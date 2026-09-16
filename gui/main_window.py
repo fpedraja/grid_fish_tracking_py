@@ -164,7 +164,8 @@ class MainWindow(QMainWindow):
         left_layout.setSpacing(3)
 
         left_vsplit = QSplitter(Qt.Vertical)
-        self._plot = TrackPlotWidget(xlim=(0, 80), ylim=(0, 120))
+        _default_cfg = FishTrackingConfig()
+        self._plot = TrackPlotWidget(xlim=_default_cfg.xlim, ylim=_default_cfg.ylim)
         self._freq_plot = FreqPlotWidget()
         left_vsplit.addWidget(self._plot)
         left_vsplit.addWidget(self._freq_plot)
@@ -232,9 +233,10 @@ class MainWindow(QMainWindow):
             self._log_msg(f"Folder: {folder}")
             n = len([f for f in os.listdir(folder) if f.lower().endswith(".wav")])
             self._status_label.setText(f"{n} WAV files found")
-            # Push sensor positions to the plot
+            # Push sensor positions and tank bounds to the plot
             cfg = self._params.to_config()
             self._plot.set_sensors(cfg.xy_meas)
+            self._plot.set_bounds(cfg.xlim, cfg.ylim)
 
     # ------------------------------------------------------------------
     # Processing
@@ -247,6 +249,8 @@ class MainWindow(QMainWindow):
 
         cfg = self._params.to_config()
         self._last_config = cfg
+        self._plot.set_sensors(cfg.xy_meas)
+        self._plot.set_bounds(cfg.xlim, cfg.ylim)
 
         # Count files to set progress max
         wav_files = sorted(f for f in os.listdir(self._folder) if f.lower().endswith(".wav"))

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import numpy as np
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QGroupBox, QFormLayout,
+    QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QFormLayout,
     QDoubleSpinBox, QSpinBox, QScrollArea, QLabel, QCheckBox, QComboBox,
+    QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
 )
 from PyQt5.QtCore import Qt
 
@@ -77,6 +79,39 @@ class ParamsPanel(QScrollArea):
         form.addRow("Merge window (ms):", self.merge_ms)
         layout.addWidget(grp)
 
+        # ---- Sensor geometry ----
+        # Editable so a different field site / electrode count / tank size
+        # doesn't require hand-editing FishTrackingConfig in pipeline.py.
+        ggrp, gform = self._group("Sensor Geometry")
+
+        self.electrode_table = QTableWidget(0, 2)
+        self.electrode_table.setHorizontalHeaderLabels(["X (cm)", "Y (cm)"])
+        self.electrode_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.electrode_table.verticalHeader().setVisible(False)
+        self.electrode_table.setMaximumHeight(210)
+        for xy in cfg.xy_meas:
+            self._add_electrode_row(xy[0], xy[1])
+        gform.addRow(self.electrode_table)
+
+        electrode_btns = QHBoxLayout()
+        add_btn = QPushButton("+ Electrode")
+        add_btn.clicked.connect(lambda: self._add_electrode_row(0.0, 0.0))
+        remove_btn = QPushButton("− Electrode")
+        remove_btn.clicked.connect(self._remove_selected_electrode)
+        electrode_btns.addWidget(add_btn)
+        electrode_btns.addWidget(remove_btn)
+        gform.addRow(electrode_btns)
+
+        self.xlim_min = _dspin(cfg.xlim[0], -1000.0, 1000.0, 5.0, 1)
+        self.xlim_max = _dspin(cfg.xlim[1], -1000.0, 1000.0, 5.0, 1)
+        self.ylim_min = _dspin(cfg.ylim[0], -1000.0, 1000.0, 5.0, 1)
+        self.ylim_max = _dspin(cfg.ylim[1], -1000.0, 1000.0, 5.0, 1)
+        self.grid_step = _dspin(cfg.grid_step, 0.1, 20.0, 0.5, 1)
+        gform.addRow("Tank X min/max (cm):", self._hpair(self.xlim_min, self.xlim_max))
+        gform.addRow("Tank Y min/max (cm):", self._hpair(self.ylim_min, self.ylim_max))
+        gform.addRow("Grid resolution (cm):", self.grid_step)
+        layout.addWidget(ggrp)
+
         # ---- Localization ----
         lgrp, lform = self._group("Localization")
         self.loc_method = QComboBox()
@@ -121,10 +156,12 @@ class ParamsPanel(QScrollArea):
         self.hard_gate_f   = _dspin(2.0,   0.1,  20.0, 0.5, 2)
         self.sig_gate      = _dspin(0.35,  0.0,   1.0, 0.05, 2)
         self.max_miss      = _ispin(10,    1,    100,   1)
+        self.dt            = _dspin(cfg.dt, 1.0, 3600.0, 1.0, 1)
         form.addRow("Hard gate pos (cm):",   self.hard_gate_pos)
         form.addRow("Hard gate freq (Hz):",  self.hard_gate_f)
         form.addRow("Amplitude gate:",       self.sig_gate)
         form.addRow("Max missed files:",     self.max_miss)
+        form.addRow("Seconds between files:", self.dt)
         layout.addWidget(grp)
 
         # ---- Tracker noise ----
@@ -170,10 +207,52 @@ class ParamsPanel(QScrollArea):
         cfg.hard_gate_f          = self.hard_gate_f.value()
         cfg.sig_gate             = self.sig_gate.value()
         cfg.max_miss             = self.max_miss.value()
+        cfg.dt                   = self.dt.value()
         cfg.notch_enabled        = self.notch_enable.isChecked()
         cfg.notch_hz             = self.notch_hz.value()
         cfg.notch_Q              = self.notch_Q.value()
+        cfg.xy_meas              = self._electrode_positions()
+        cfg.xlim                 = (self.xlim_min.value(), self.xlim_max.value())
+        cfg.ylim                 = (self.ylim_min.value(), self.ylim_max.value())
+        cfg.grid_step            = self.grid_step.value()
         return cfg
+
+    # ------------------------------------------------------------------
+    # Sensor geometry table
+    # ------------------------------------------------------------------
+
+    def _add_electrode_row(self, x: float, y: float) -> None:
+        row = self.electrode_table.rowCount()
+        self.electrode_table.insertRow(row)
+        self.electrode_table.setCellWidget(row, 0, _dspin(float(x), -1000.0, 1000.0, 1.0, 1))
+        self.electrode_table.setCellWidget(row, 1, _dspin(float(y), -1000.0, 1000.0, 1.0, 1))
+
+    def _remove_selected_electrode(self) -> None:
+        rows = {idx.row() for idx in self.electrode_table.selectedIndexes()}
+        if not rows:
+            rows = {self.electrode_table.rowCount() - 1}
+        for row in sorted(rows, reverse=True):
+            if row >= 0:
+                self.electrode_table.removeRow(row)
+
+    def _electrode_positions(self) -> np.ndarray:
+        n = self.electrode_table.rowCount()
+        xy = np.zeros((n, 2), dtype=float)
+        for row in range(n):
+            xy[row, 0] = self.electrode_table.cellWidget(row, 0).value()
+            xy[row, 1] = self.electrode_table.cellWidget(row, 1).value()
+        return xy
+
+    @staticmethod
+    def _hpair(a: QDoubleSpinBox, b: QDoubleSpinBox) -> QWidget:
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(4)
+        h.addWidget(a)
+        h.addWidget(QLabel("–"))
+        h.addWidget(b)
+        return w
 
     # ------------------------------------------------------------------
     @staticmethod

@@ -85,6 +85,17 @@ class TrackPlotWidget(QWidget):
             y=xy_meas[:, 0].tolist(),   # tank X → vertical
         )
 
+    def set_bounds(self, xlim: tuple, ylim: tuple) -> None:
+        """Update the tank bounds (cm) — call after loading a config for a
+        different tank/field-site size than the widget was constructed with."""
+        self._xlim = xlim
+        self._ylim = ylim
+        self._plot.setLimits(xMin=None, xMax=None, yMin=None, yMax=None)
+        self._plot.setXRange(*ylim, padding=0)
+        self._plot.setYRange(*xlim, padding=0)
+        self._plot.setLimits(xMin=ylim[0], xMax=ylim[1],
+                              yMin=xlim[0], yMax=xlim[1])
+
     def record(self, file_idx: int, result) -> None:
         """Store observations from *result* at *file_idx* and plot them."""
         for fish in result.fish:
