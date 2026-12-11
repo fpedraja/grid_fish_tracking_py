@@ -14,11 +14,10 @@ Improvements over the MATLAB version:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
-from scipy.linalg import block_diag
 from scipy.optimize import linear_sum_assignment
 from scipy.stats import chi2
 
@@ -26,6 +25,15 @@ from scipy.stats import chi2
 # ---------------------------------------------------------------------------
 # Track dataclass
 # ---------------------------------------------------------------------------
+
+@dataclass
+class PulseEndpoint:
+    time: float  # boundary pulse time since recording start, seconds
+    x: float
+    y: float
+    rate: float
+    signature: np.ndarray
+
 
 @dataclass
 class Track:
@@ -36,6 +44,8 @@ class Track:
     age:      int = 0             # total frames alive
     last_det: Optional[np.ndarray] = None   # last accepted measurement (3,)
     sig:      Optional[np.ndarray] = None   # amplitude fingerprint (C,)
+    detection_index: int | None = None      # detection assigned in this update
+    tail: PulseEndpoint | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +116,8 @@ class KalmanFishTracker:
                centroids: np.ndarray,
                freqs:     np.ndarray,
                amp_sigs:  list,
-               dt:        float = 60.0) -> list[Track]:
+               dt:        float = 60.0, *, endpoints=None,
+               start_separation: float | None = None) -> list[Track]:
         """Predict, associate, and update tracks with new detections.
 
         Args:
@@ -114,11 +125,15 @@ class KalmanFishTracker:
             freqs:     (N,) discharge frequencies in Hz
             amp_sigs:  list of N fingerprint arrays (C,) or None
             dt:        time elapsed since the previous call (seconds)
+            endpoints: optional (first, last) pulse summaries per detection
+            start_separation: seconds between adjacent recording starts, if known
 
         Returns:
             Current list of all live Track objects.
         """
         N = len(centroids)
+        if endpoints is None:
+            endpoints = [(None, None)] * N
         F = self._F(dt)
         Q = self._Q(dt)
         H = self._H()
@@ -128,6 +143,7 @@ class KalmanFishTracker:
 
         # ---- Predict ----
         for t in self.tracks:
+            t.detection_index = None
             t.x = F @ t.x
             t.P = F @ t.P @ F.T + Q
             t.x = self._clamp(t.x)
@@ -173,12 +189,30 @@ class KalmanFishTracker:
         assigned_tracks: set = set()
         assigned_dets:   set = set()
 
-        if nT > 0 and N > 0 and np.any(np.isfinite(cost)):
+        boundary = np.zeros((nT, N), dtype=bool)
+        if start_separation is not None and start_separation > 0:
+            for i, t in enumerate(self.tracks):
+                if t.miss == 0 and t.tail is not None:
+                    for j, (head, _) in enumerate(endpoints):
+                        boundary[i, j] = self._continues_train(t.tail, head, start_separation)
+
+        # Reserve only mutually unique pulse continuations. Run the original
+        # assignment on the remaining rows and columns, including ambiguous pairs.
+        remaining = cost.copy()
+        for i, j in zip(*np.nonzero(boundary)):
+            if boundary[i].sum() == 1 and boundary[:, j].sum() == 1:
+                pairs.append((i, j))
+                assigned_tracks.add(i)
+                assigned_dets.add(j)
+                remaining[i, :] = np.inf
+                remaining[:, j] = np.inf
+
+        if np.any(np.isfinite(remaining)):
             row_ind, col_ind = linear_sum_assignment(
-                np.where(np.isfinite(cost), cost, 1e9)
+                np.where(np.isfinite(remaining), remaining, 1e9)
             )
             for r, c in zip(row_ind, col_ind):
-                if np.isfinite(cost[r, c]):
+                if np.isfinite(remaining[r, c]):
                     pairs.append((r, c))
                     assigned_tracks.add(r)
                     assigned_dets.add(c)
@@ -197,10 +231,14 @@ class KalmanFishTracker:
             t.miss    = 0
             t.age    += 1
             t.last_det = z.copy()
+            t.detection_index = j
+            t.tail = endpoints[j][1]
+            reason = (f"cost={cost[i,j]:.2f}" if np.isfinite(remaining[i,j])
+                      else "continuous EODs across file boundary")
             self.last_log.append(
                 f"  MATCHED  det({centroids[j,0]:.0f},{centroids[j,1]:.0f} "
                 f"{freqs[j]:.1f}Hz) → track#{t.id} "
-                f"(cost={cost[i,j]:.2f})"
+                f"({reason})"
             )
             # EMA update of amplitude fingerprint
             sig_j = amp_sigs[j]
@@ -249,6 +287,8 @@ class KalmanFishTracker:
                     id=self._next_id, x=x0, P=P0, miss=0, age=1,
                     last_det=np.array([centroids[j, 0], centroids[j, 1], freqs[j]]),
                     sig=s0,
+                    detection_index=j,
+                    tail=endpoints[j][1],
                 ))
                 self.last_log.append(
                     f"  NEW      track#{self._next_id} "
@@ -275,6 +315,17 @@ class KalmanFishTracker:
     # Private helpers
     # ------------------------------------------------------------------
 
+    def _continues_train(self, tail, head, separation):
+        if head is None:
+            return False
+        gap = separation + head.time - tail.time
+        period = 2 / (tail.rate + head.rate)
+        return (0.45 * period <= gap <= 3.5 * period
+                and abs(head.rate - tail.rate) <= min(2.0, self.hard_gate_f)
+                and np.hypot(head.x - tail.x, head.y - tail.y)
+                    <= min(2 * self.meas_sig_pos, self.hard_gate_pos)
+                and self._amplitude_cost(tail.signature, head.signature) is not None)
+
     def _F(self, dt: float) -> np.ndarray:
         return np.array([
             [1, 0, dt, 0,  0],
@@ -292,10 +343,14 @@ class KalmanFishTracker:
         ], dtype=float)
 
     def _Q(self, dt: float) -> np.ndarray:
-        q_acc = 3.0 * self.wander**2 / dt**3
-        Qcv   = np.array([[dt**3 / 3, dt**2 / 2],
-                           [dt**2 / 2, dt       ]]) * q_acc
-        return block_diag(Qcv, Qcv, np.array([[self.freq_drift**2]]))
+        q_acc = 3.0 * self.wander**2 / 60.0**3
+        axis_noise = np.array([[dt**3 / 3, dt**2 / 2],
+                               [dt**2 / 2, dt]]) * q_acc
+        noise = np.zeros((5, 5))
+        noise[np.ix_([0, 2], [0, 2])] = axis_noise
+        noise[np.ix_([1, 3], [1, 3])] = axis_noise
+        noise[4, 4] = self.freq_drift**2 * dt / 60.0
+        return noise
 
     def _R(self) -> np.ndarray:
         return np.diag([self.meas_sig_pos**2,

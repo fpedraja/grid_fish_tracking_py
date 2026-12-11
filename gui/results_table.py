@@ -11,7 +11,8 @@ from PyQt5.QtGui import QColor
 from pipeline import FileResult
 
 
-_HEADERS = ["File", "Events", "Clusters", "Fish IDs", "Frequencies (Hz)", "Positions (cm)", "Std x,y (cm)"]
+_HEADERS = ["File", "Events", "Fish", "Track IDs", "Frequencies (Hz)", "Positions (cm)",
+            "Event spread σx, σy (cm)", "Status"]
 
 
 class ResultsTable(QTableWidget):
@@ -43,15 +44,18 @@ class ResultsTable(QTableWidget):
 
         values = [
             result.filename,
-            str(result.n_events),
-            str(result.n_clusters),
+            str(result.n_events) if result.fs is not None else "—",
+            str(len(result.fish)) if result.fs is not None else "—",
             ids   or "—",
             freqs or "—",
             pos   or "—",
             stds  or "—",
+            result.message or "Tracked",
         ]
         for col, val in enumerate(values):
             item = QTableWidgetItem(val)
+            if col == 2 and result.fs is not None:
+                item.setToolTip(f"Assigned fish IDs in this file. Accepted spatial clusters: {result.n_clusters}")
             item.setTextAlignment(Qt.AlignVCenter | Qt.AlignLeft)
             self.setItem(row, col, item)
 

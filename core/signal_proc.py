@@ -1,11 +1,14 @@
 """Signal processing: filtering, envelope extraction, peak detection, event merging."""
 
+from __future__ import annotations
+
 import numpy as np
-from scipy.signal import butter, filtfilt, lfilter, hilbert, find_peaks, iircomb
+from scipy.signal import butter, lfilter, hilbert, find_peaks, iircomb, iirnotch, sosfilt
 
 
 def comb_notch_filter(data: np.ndarray, fs: float,
-                      freq: float = 60.0, Q: float = 30.0) -> np.ndarray:
+                      freq: float = 60.0, Q: float = 30.0,
+                      max_hz: float | None = None) -> np.ndarray:
     """Remove powerline fundamental and all harmonics with an IIR comb notch filter.
 
     Args:
@@ -13,18 +16,28 @@ def comb_notch_filter(data: np.ndarray, fs: float,
         fs:   sample rate (Hz)
         freq: powerline fundamental frequency (Hz) — typically 50 or 60
         Q:    quality factor; higher = narrower notch per harmonic
+        max_hz: highest relevant harmonic when a comb cannot use the sample rate
 
     Returns:
         Filtered data (N x C).
     """
-    b, a = iircomb(freq, Q, ftype='notch', fs=fs)
-    return lfilter(b, a, data, axis=0)
+    if np.isclose(round(fs / freq) * freq, fs, rtol=0, atol=1e-9):
+        b, a = iircomb(freq, Q, ftype='notch', fs=fs)
+        return lfilter(b, a, data, axis=0)
+
+    limit = fs / 2 if max_hz is None else min(fs / 2, max_hz)
+    sections = []
+    for harmonic in np.arange(freq, limit, freq):
+        # Use the same absolute bandwidth at each harmonic as the comb.
+        b, a = iirnotch(harmonic, Q * harmonic / freq, fs=fs)
+        sections.append(np.concatenate((b, a)))
+    return sosfilt(sections, data, axis=0) if sections else data
 
 
 def bandpass_filter(data: np.ndarray, fs: float,
                     low_hz: float = 300.0, high_hz: float = 2000.0,
                     order: int = 3) -> np.ndarray:
-    """Zero-phase Butterworth bandpass filter.
+    """Causal Butterworth bandpass filter.
 
     Args:
         data:   (N x C) raw audio samples
@@ -38,8 +51,8 @@ def bandpass_filter(data: np.ndarray, fs: float,
     """
     nyq = fs / 2.0
     Wn = [low_hz / nyq, high_hz / nyq]
-    b, a = butter(order, Wn, btype="bandpass")
-    return lfilter(b, a, data, axis=0)
+    sos = butter(order, Wn, btype="bandpass", output="sos")
+    return sosfilt(sos, data, axis=0)
 
 
 def compute_envelope(filtered: np.ndarray) -> np.ndarray:
@@ -103,6 +116,18 @@ def merge_event_times(all_times: np.ndarray, fs: float,
     diffs = np.diff(all_times)
     keep = np.concatenate([[True], diffs >= merge_samp])
     return all_times[keep]
+
+
+def eod_windows(filtered: np.ndarray, samples: np.ndarray, fs: float) -> np.ndarray:
+    """Signed waveforms within 1.5 ms of each detection, NaN outside the file."""
+    radius = max(1, round(0.0015 * fs))
+    windows = np.full((len(samples), 2 * radius + 1, filtered.shape[1]),
+                      np.nan, dtype=np.float32)
+    for column, offset in enumerate(range(-radius, radius + 1)):
+        indices = samples + offset
+        valid = (indices >= 0) & (indices < len(filtered))
+        windows[valid, column] = filtered[indices[valid]]
+    return windows
 
 
 def amplitude_snapshots(env: np.ndarray, event_times: np.ndarray) -> np.ndarray:

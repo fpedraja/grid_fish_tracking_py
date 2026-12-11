@@ -4,6 +4,8 @@ clustering, and tracking for a folder of 1-minute WAV recordings."""
 from __future__ import annotations
 
 import os
+import re
+from datetime import datetime
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -16,11 +18,11 @@ from core.signal_proc import (bandpass_filter, comb_notch_filter,
                                compute_envelope,
                                detect_peaks_all_channels, merge_event_times,
                                amplitude_snapshots)
-from core.localization import (build_spatial_grid, precompute_spatial_weights,
+from core.localization import (build_spatial_grid, precompute_spatial_weights, estimate_trajectory,
                                 localize_events, localize_events_weighted_centroid)
-from core.clustering import (cluster_events_dbscan, compute_cluster_stats,
+from core.clustering import (amplitude_fingerprint, cluster_events_dbscan, compute_cluster_stats, link_sequential_clusters,
                               compute_amp_fingerprints, filter_valid_clusters)
-from core.kalman_tracker import KalmanFishTracker
+from core.kalman_tracker import KalmanFishTracker, PulseEndpoint
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +95,9 @@ class FishTrackingConfig:
     notch_enabled: bool  = False
     notch_hz:      float = 50.0   # powerline fundamental (Hz) — Uruguay: 50 Hz
     notch_Q:       float = 30.0   # quality factor (higher = narrower notch)
+    within_file_gap_s: float = 0.0  # 0 disables temporal linking
+    within_file_speed: float = 60.0  # apparent endpoint speed allowance, cm/s
+    link_file_boundaries: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -102,10 +107,12 @@ class FishTrackingConfig:
 @dataclass
 class FileResult:
     filename:   str
-    fs:         float
+    fs:         float | None
     n_events:   int
     n_clusters: int
     fish: list     # list[dict]: keys id, x, y, freq
+    message: str | None = None
+    file_number: int = 1            # 1-based position in the sorted folder
 
 
 # ---------------------------------------------------------------------------
@@ -124,13 +131,80 @@ def _pick_snippet(event_times: np.ndarray, fs: float, n_samples: int) -> tuple:
     """Return (i0, i1) of the 1-second window containing the most events."""
     if len(event_times) == 0:
         return 0, min(n_samples, int(fs))
-    n_wins = max(1, int(n_samples / fs))
-    t_sec = event_times / fs
-    counts, _ = np.histogram(t_sec, bins=np.arange(0, n_wins + 1))
+    counts = np.bincount((event_times // int(fs)).astype(np.intp))
     best = int(np.argmax(counts))
     i0 = int(best * fs)
     i1 = min(n_samples, int((best + 1) * fs))
     return i0, i1
+
+
+def list_wav_files(folder_path: str) -> list[str]:
+    with os.scandir(folder_path) as entries:
+        return sorted(e.name for e in entries
+                      if e.name.lower().endswith(".wav") and e.is_file())
+
+
+def read_wav(path: str) -> tuple[np.ndarray, int]:
+    """Read WAV samples as floats, including scipy's integer PCM fallback."""
+    try:
+        return sf.read(path, always_2d=True)
+    except (OSError, RuntimeError):
+        fs, samples = _wavfile.read(path)
+        data = samples.astype(np.float64)
+        if samples.dtype.kind in "iu":
+            info = np.iinfo(samples.dtype)
+            midpoint = (int(info.max) - int(info.min) + 1) // 2
+            if samples.dtype.kind == "u":
+                data -= midpoint
+            data /= midpoint
+        if data.ndim == 1:
+            data = data[:, None]
+        return data, fs
+
+
+def _read_recording(path: str, config: FishTrackingConfig) -> tuple[np.ndarray, int]:
+    if os.path.getsize(path) == 0:
+        raise ValueError("Empty WAV file")
+    data, fs = read_wav(path)
+    if len(data) < 2:
+        raise ValueError("WAV contains fewer than two samples")
+    if data.shape[1] != len(config.xy_meas):
+        raise ValueError(f"Channel mismatch: got {data.shape[1]}, expected {len(config.xy_meas)}")
+    if config.bp_high >= fs / 2:
+        raise ValueError(f"Sample rate {fs} Hz is too low for a {config.bp_high:g} Hz cutoff")
+    if not np.isfinite(data).all():
+        raise ValueError("WAV contains non-finite samples")
+    return data, fs
+
+
+def _recording_separation(previous, current, nominal_dt):
+    if previous is None or current[0] != previous[0] + 1:
+        return None
+    # Logger filenames contain the actual start time, including acquisition gaps.
+    pattern = r"(.*?)(\d{8}T\d{6})\.wav"
+    left, right = [re.fullmatch(pattern, name, re.I) for name in (previous[1], current[1])]
+    if left is None and right is None:
+        return nominal_dt
+    if left is None or right is None or left[1] != right[1]:
+        return None
+    try:
+        return (datetime.strptime(right[2], "%Y%m%dT%H%M%S")
+                - datetime.strptime(left[2], "%Y%m%dT%H%M%S")).total_seconds()
+    except ValueError:
+        return None
+
+
+def _pulse_endpoint(indices, boundary_index, samples, x, y, snaps, fs):
+    """Summarize a short, locally regular run of pulses at a cluster edge."""
+    if len(indices) < 8:
+        return None
+    intervals = np.diff(samples[indices]) / fs
+    period = np.median(intervals)
+    if (period <= 0 or np.any(intervals > 3.5 * period)
+            or np.mean(np.abs(intervals - period) <= 0.2 * period) < 0.8):
+        return None
+    return PulseEndpoint(samples[indices[boundary_index]] / fs, np.median(x[indices]),
+                         np.median(y[indices]), 1 / period, amplitude_fingerprint(snaps[indices]))
 
 
 def process_folder(folder_path: str,
@@ -138,7 +212,10 @@ def process_folder(folder_path: str,
                    progress_cb: ProgressCB = None,
                    signal_cb:   ProgressCB = None,
                    cluster_cb:  ProgressCB = None,
-                   stop_flag:   Optional[Callable] = None
+                   stop_flag:   Optional[Callable] = None,
+                   envelope_cb: ProgressCB = None,
+                   events_cb: ProgressCB = None,
+                   recordings: tuple[tuple[int, str], ...] | None = None
                    ) -> tuple[list[FileResult], pd.DataFrame]:
     """Process all WAV files in *folder_path*.
 
@@ -146,24 +223,34 @@ def process_folder(folder_path: str,
         folder_path:  path to directory containing 1-minute WAV files
         config:       FishTrackingConfig instance
         progress_cb:  optional callback(file_idx, total, fname, msg, result)
+        signal_cb:    optional callback(fs, snippet, event_times, labels, fname)
+        envelope_cb:  optional callback(envelope_snippet) for the same preview window
+        events_cb:    optional callback(fs, filtered, event_samples, cluster_labels)
+                      to extract short event windows across the recording
+        cluster_cb:   optional callback(snaps, labels, fname) for accepted clusters
         stop_flag:    optional callable returning True to abort early
+        recordings:   selected (one-based folder index, WAV filename) pairs in order
 
     Returns:
-        (results, df) where *results* is a list of FileResult objects and
-        *df* is a pandas DataFrame with columns
-        [file_idx, filename, track_id, x_cm, y_cm, freq_hz].
+        (results, df), with a FileResult per visited WAV and one DataFrame row
+        per matched detection. Skipped files have no sample rate.
     """
-    wav_files = sorted(
-        f for f in os.listdir(folder_path) if f.lower().endswith(".wav")
-    )
-    if not wav_files:
+    if recordings is None:
+        recordings = tuple(enumerate(list_wav_files(folder_path), start=1))
+    if not recordings:
         raise ValueError(f"No WAV files found in: {folder_path}")
+    if not 0 < config.bp_low < config.bp_high:
+        raise ValueError("Bandpass low cutoff must be positive and below the high cutoff")
+    if any(lo >= hi for lo, hi in (config.xlim, config.ylim)):
+        raise ValueError("Tank bounds must increase on both axes")
+    if not len(config.xy_meas):
+        raise ValueError("Add at least one sensor position")
+    if config.dt <= 0:
+        raise ValueError("Seconds between files must be positive")
 
-    n_ch = len(config.xy_meas)
-
-    # Pre-compute spatial structures (done once, shared across all files)
-    xy_grid  = build_spatial_grid(config.xlim, config.ylim, config.grid_step)
-    W_proto  = precompute_spatial_weights(config.xy_meas, xy_grid, config.sigma_spatial)
+    if config.localization_method != "weighted_centroid":
+        xy_grid = build_spatial_grid(config.xlim, config.ylim, config.grid_step)
+        W_proto = precompute_spatial_weights(config.xy_meas, xy_grid, config.sigma_spatial)
 
     tracker = KalmanFishTracker(
         meas_sig_pos  = config.meas_sig_pos,
@@ -181,163 +268,140 @@ def process_folder(folder_path: str,
     results:    list[FileResult] = []
     track_rows: list[dict]       = []
 
-    for file_idx, fname in enumerate(wav_files):
+    total = len(recordings)
+    for file_idx, (file_number, fname) in enumerate(recordings):
         if stop_flag and stop_flag():
             break
 
-        fpath = os.path.join(folder_path, fname)
-        if os.path.getsize(fpath) == 0:
-            _cb(progress_cb, file_idx, len(wav_files), fname, "Empty file – skipped", None)
-            continue
-        _cb(progress_cb, file_idx, len(wav_files), fname, None, None)
+        _cb(progress_cb, file_idx, total, fname, None, None)
+        fs = None
+        n_events = 0
+        valid_stats, valid_fps = [], []
+        message = None
 
-        # ---- Load audio (soundfile first; fall back to scipy for non-standard WAVs) ----
         try:
-            data, fs = sf.read(fpath)
-        except Exception:
-            try:
-                fs, data = _wavfile.read(fpath)
-                data = data.astype(np.float32)
-                if data.max() > 1.0:
-                    data /= np.iinfo(np.int16).max  # normalise int16 → [-1, 1]
-            except Exception as exc:
-                _cb(progress_cb, file_idx, len(wav_files), fname,
-                    f"Read error: {exc}", None)
-                continue
-
-        if data.ndim == 1:
-            data = data[:, np.newaxis]
-
-        if data.shape[1] != n_ch:
-            _cb(progress_cb, file_idx, len(wav_files), fname,
-                f"Channel mismatch: got {data.shape[1]}, expected {n_ch}", None)
-            continue
-
-        # ---- Signal processing ----
-        if config.notch_enabled:
-            data = comb_notch_filter(data, fs, config.notch_hz, config.notch_Q)
-        filtered = bandpass_filter(data, fs, config.bp_low,
-                                   config.bp_high, config.bp_order)
-        env = compute_envelope(filtered)
-
-        # ---- Peak detection ----
-        raw_times  = detect_peaks_all_channels(env, fs,
-                                               config.min_pk_height,
-                                               config.mpd_ms)
-        event_times = merge_event_times(raw_times, fs, config.merge_ms)
-
-        if len(event_times) < config.min_events_for_fish:
-            _cb(progress_cb, file_idx, len(wav_files), fname,
-                f"Too few events: {len(event_times)}", None)
-            if signal_cb is not None:
-                i0, i1 = _pick_snippet(event_times, fs, filtered.shape[0])
-                win_mask = (event_times >= i0) & (event_times < i1)
-                _cb(signal_cb, float(fs), filtered[i0:i1, :],
-                    (event_times[win_mask] - i0) / fs, None, fname)
-            continue
-
-        # ---- Localization ----
-        snaps    = amplitude_snapshots(env, event_times)
-
-        # Signal viewer: best 1-second snippet (pre-cluster; labels=None)
-        if signal_cb is not None:
-            i0, i1 = _pick_snippet(event_times, fs, filtered.shape[0])
-            win_mask = (event_times >= i0) & (event_times < i1)
-            _cb(signal_cb, float(fs), filtered[i0:i1, :],
-                (event_times[win_mask] - i0) / fs, None, fname)
-
-        if config.localization_method == "weighted_centroid":
-            X, Y = localize_events_weighted_centroid(
-                snaps, config.xy_meas, config.top_n_electrodes)
+            data, fs = _read_recording(os.path.join(folder_path, fname), config)
+        except (OSError, RuntimeError, ValueError, EOFError) as exc:
+            message = f"Skipped: {exc}"
         else:
-            X, Y = localize_events(snaps, W_proto, xy_grid)
+            if config.notch_enabled:
+                data = comb_notch_filter(data, fs, config.notch_hz, config.notch_Q,
+                                         max_hz=config.bp_high + config.notch_hz)
+            filtered = bandpass_filter(data, fs, config.bp_low,
+                                       config.bp_high, config.bp_order)
+            env = compute_envelope(filtered)
+            raw_times = detect_peaks_all_channels(env, fs, config.min_pk_height,
+                                                  config.mpd_ms)
+            event_times = merge_event_times(raw_times, fs, config.merge_ms)
+            n_events = len(event_times)
+            labels = np.full(n_events, -1, dtype=int)
 
-        # ---- DBSCAN clustering ----
-        labels = cluster_events_dbscan(X, Y, config.eps_phys, config.min_pts)
-        if not np.any(labels >= 0):
-            _cb(progress_cb, file_idx, len(wav_files), fname,
-                "No clusters found", None)
-            continue
+            if 0 < n_events and n_events >= config.min_events_for_fish:
+                snaps = amplitude_snapshots(env, event_times)
+                if config.localization_method == "weighted_centroid":
+                    X, Y = localize_events_weighted_centroid(
+                        snaps, config.xy_meas, config.top_n_electrodes)
+                else:
+                    X, Y = localize_events(snaps, W_proto, xy_grid)
 
-        # ---- Per-cluster stats + fingerprints ----
-        stats        = compute_cluster_stats(event_times, X, Y, labels, fs)
-        fingerprints = compute_amp_fingerprints(snaps, labels)
-        valid_stats, valid_fps = filter_valid_clusters(
-            stats, fingerprints,
-            config.min_events_per_cluster,
-            config.min_dur_per_cluster,
-            config.min_freq_hz,
-            config.max_freq_hz,
-        )
+                labels = cluster_events_dbscan(X, Y, config.eps_phys, config.min_pts)
+                groups = labels
+                if config.within_file_gap_s > 0:
+                    groups = link_sequential_clusters(
+                        event_times, X, Y, labels, fs, config.within_file_gap_s,
+                        config.within_file_speed, config.eps_phys, config.hard_gate_f)
+                stats = compute_cluster_stats(event_times, X, Y, groups, fs)
+                for stat in stats:
+                    members = np.unique(labels[groups == stat["label"]])
+                    stat["spatial_labels"] = members.tolist()
+                    if len(members) > 1:
+                        # Silent gaps between linked groups do not count as observed duration.
+                        stat["duration"] = sum(np.ptp(event_times[labels == k]) / fs for k in members)
+                        _cb(progress_cb, file_idx, total, fname,
+                            f"Temporal link: spatial clusters {members.tolist()}", None)
+                fingerprints = compute_amp_fingerprints(snaps, groups)
+                valid_stats, valid_fps = filter_valid_clusters(
+                    stats, fingerprints, config.min_events_per_cluster,
+                    config.min_dur_per_cluster, config.min_freq_hz, config.max_freq_hz,
+                )
+                if not valid_stats:
+                    message = "No valid clusters" if stats else "No clusters found"
+                valid = np.isin(groups, [s["label"] for s in valid_stats])
+                labels[~valid] = -1
+                if valid_stats and cluster_cb is not None:
+                    _cb(cluster_cb, snaps[valid], labels[valid], fname)
+            else:
+                message = f"Too few events: {n_events}"
 
-        if not valid_stats:
-            _cb(progress_cb, file_idx, len(wav_files), fname,
-                "No valid clusters after filtering", None)
-            continue
+            if events_cb is not None:
+                events_cb(fs, filtered, event_times, labels)
+            if signal_cb is not None or envelope_cb is not None:
+                i0, i1 = _pick_snippet(event_times, fs, len(filtered))
+                if envelope_cb is not None:
+                    envelope_cb(env[i0:i1].copy())
+            if signal_cb is not None:
+                window = (event_times >= i0) & (event_times < i1)
+                _cb(signal_cb, float(fs), filtered[i0:i1].copy(),
+                    (event_times[window] - i0) / fs, labels[window], fname)
 
-        # Update signal viewer with cluster-colour-coded snippet
-        if signal_cb is not None:
-            i0, i1 = _pick_snippet(event_times, fs, filtered.shape[0])
-            win_mask = (event_times >= i0) & (event_times < i1)
-            _cb(signal_cb, float(fs), filtered[i0:i1, :],
-                (event_times[win_mask] - i0) / fs, labels[win_mask], fname)
-
-        # UMAP/PCA cluster identity scatter
-        if cluster_cb is not None:
-            valid_label_set = {s["label"] for s in valid_stats}
-            fp_mask = np.isin(labels, sorted(valid_label_set))
-            _cb(cluster_cb, snaps[fp_mask], labels[fp_mask], fname)
-
-        # Sort by frequency descending (matches MATLAB behaviour)
-        order       = np.argsort([-s["freq"] for s in valid_stats])
+        # Advance by one file slot even when the recording has no usable detections.
+        order = sorted(range(len(valid_stats)), key=lambda i: -valid_stats[i]["freq"])
         valid_stats = [valid_stats[i] for i in order]
-        valid_fps   = [valid_fps[i]   for i in order]
-
+        valid_fps = [valid_fps[i] for i in order]
         centroids = np.array([[s["centroid_x"], s["centroid_y"]]
-                               for s in valid_stats])
-        freqs     = np.array([s["freq"] for s in valid_stats])
+                              for s in valid_stats]).reshape(-1, 2)
+        freqs = np.array([s["freq"] for s in valid_stats])
+        endpoints = []
+        separation = None
+        if config.link_file_boundaries:
+            previous = recordings[file_idx - 1] if file_idx else None
+            separation = _recording_separation(previous, (file_number, fname), config.dt)
+            for stat in valid_stats:
+                indices = np.flatnonzero(groups == stat["label"])
+                head = _pulse_endpoint(indices[:20], 0, event_times, X, Y, snaps, fs)
+                tail = _pulse_endpoint(indices[-20:], -1, event_times, X, Y, snaps, fs)
+                endpoints.append((head, tail))
+        tracker.update(centroids, freqs, valid_fps, config.dt,
+                       endpoints=endpoints or None, start_separation=separation)
 
-        # ---- Kalman tracker update ----
-        tracks  = tracker.update(centroids, freqs, valid_fps, config.dt)
-        matched = [t for t in tracks if t.miss == 0]
-
-        # Emit per-association log lines via progress callback
-        for line in getattr(tracker, "last_log", []):
-            _cb(progress_cb, file_idx, len(wav_files), fname, line, None)
+        for line in tracker.last_log:
+            _cb(progress_cb, file_idx, total, fname, line, None)
 
         fish_list = []
-        for t in matched:
-            # Find nearest cluster to get raw position std
-            dists = [np.hypot(t.x[0] - s["centroid_x"], t.x[1] - s["centroid_y"])
-                     for s in valid_stats]
-            nearest = valid_stats[int(np.argmin(dists))]
+        for t in tracker.matched_tracks:
+            detection = valid_stats[t.detection_index]
+            assigned = groups == detection["label"]
             fish_list.append({
                 "id":    t.id,
+                "cluster_label": int(detection["label"]),
+                "spatial_labels": detection["spatial_labels"],
                 "x":     float(t.x[0]),
                 "y":     float(t.x[1]),
                 "freq":  float(t.x[4]),
-                "std_x": nearest["std_x"],
-                "std_y": nearest["std_y"],
+                "std_x": detection["std_x"],
+                "std_y": detection["std_y"],
+                "trajectory": estimate_trajectory(event_times[assigned], X[assigned],
+                                                  Y[assigned], fs),
             })
             track_rows.append({
-                "file_idx":  file_idx + 1,
+                "file_idx":  file_number,
                 "filename":  fname,
                 "track_id":  t.id,
                 "x_cm":      float(t.x[0]),
                 "y_cm":      float(t.x[1]),
                 "freq_hz":   float(t.x[4]),
-                "std_x_cm":  nearest["std_x"],
-                "std_y_cm":  nearest["std_y"],
+                "std_x_cm":  detection["std_x"],
+                "std_y_cm":  detection["std_y"],
             })
 
         result = FileResult(
-            filename=fname, fs=float(fs),
-            n_events=len(event_times),
-            n_clusters=len(valid_stats),
-            fish=fish_list,
+            filename=fname, fs=fs,
+            n_events=n_events,
+            n_clusters=sum(len(s["spatial_labels"]) for s in valid_stats),
+            fish=fish_list, message=message, file_number=file_number,
         )
         results.append(result)
-        _cb(progress_cb, file_idx, len(wav_files), fname, None, result)
+        _cb(progress_cb, file_idx, total, fname, message, result)
 
     cols = ["file_idx", "filename", "track_id", "x_cm", "y_cm", "freq_hz", "std_x_cm", "std_y_cm"]
     df   = pd.DataFrame(track_rows) if track_rows else pd.DataFrame(columns=cols)
@@ -351,7 +415,4 @@ def process_folder(folder_path: str,
 
 def _cb(fn, *args):
     if fn is not None:
-        try:
-            fn(*args)
-        except Exception:
-            pass
+        fn(*args)

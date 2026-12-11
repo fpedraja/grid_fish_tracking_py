@@ -11,9 +11,8 @@ from collections import defaultdict
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QColor
-from PyQt5.QtWidgets import QWidget, QVBoxLayout
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QComboBox
 
 _PALETTE = [
     "#e06c75", "#98c379", "#e5c07b", "#61afef",
@@ -22,13 +21,9 @@ _PALETTE = [
 ]
 
 
-def _color(fish_id: int) -> tuple:
+def track_color(fish_id: int) -> tuple:
     c = QColor(_PALETTE[fish_id % len(_PALETTE)])
     return (c.red(), c.green(), c.blue(), 220)
-
-
-# One stored observation
-_Obs = tuple   # (fish_id, x, y, freq, std_x, std_y)
 
 
 class TrackPlotWidget(QWidget):
@@ -47,9 +42,14 @@ class TrackPlotWidget(QWidget):
         self._glw.setBackground("#0d0d2a")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        self._scope = QComboBox()
+        self._scope.addItems(["Fish tracks: selected file", "Fish tracks: through selected file"])
+        self._scope.setCurrentIndex(1)
+        self._scope.setAccessibleName("Trajectory time range")
+        layout.addWidget(self._scope)
         layout.addWidget(self._glw)
 
-        self._plot = self._glw.addPlot(title="Fish Tracks")
+        self._plot = self._glw.addPlot(title="\u25cb Start   \u25cf End")
         self._plot.setLabel("bottom", "Y (cm)")
         self._plot.setLabel("left",   "X (cm)")
         self._plot.setXRange(*ylim, padding=0)
@@ -67,13 +67,11 @@ class TrackPlotWidget(QWidget):
         )
         self._plot.addItem(self._sensor_scatter)
 
-        # All recorded observations: file_idx → list[_Obs]
-        self._history: dict[int, list[_Obs]] = defaultdict(list)
-        self._max_file_idx: int = 0
-
-        # Live plot items per fish id
-        self._tracks: dict = {}
+        self._history = {}
+        self._file_idx = 0
+        self._tracks = {}
         self._legend = self._plot.addLegend(offset=(10, 10))
+        self._scope.currentIndexChanged.connect(self._redraw)
 
     # ------------------------------------------------------------------
     # Public API
@@ -97,35 +95,21 @@ class TrackPlotWidget(QWidget):
                               yMin=xlim[0], yMax=xlim[1])
 
     def record(self, file_idx: int, result) -> None:
-        """Store observations from *result* at *file_idx* and plot them."""
-        for fish in result.fish:
-            obs: _Obs = (
-                fish["id"], fish["x"], fish["y"], fish["freq"],
-                fish.get("std_x", 0.0), fish.get("std_y", 0.0),
-            )
-            self._history[file_idx].append(obs)
-        self._max_file_idx = max(self._max_file_idx, file_idx)
-        # Paint new points immediately (live mode)
-        for obs in self._history[file_idx]:
-            self._paint_obs(obs)
+        """Store this file's time-ordered paths and show its position on the slider."""
+        self._history[file_idx] = result
+        self.show_up_to(file_idx)
 
     def show_up_to(self, file_idx: int) -> None:
-        """Replay all observations for files 0 … file_idx."""
-        self._clear_plot_items()
-        for idx in sorted(self._history.keys()):
-            if idx > file_idx:
-                break
-            for obs in self._history[idx]:
-                self._paint_obs(obs)
+        self._file_idx = file_idx
+        self._redraw()
 
     def clear_all(self) -> None:
-        self._clear_plot_items()
         self._history.clear()
-        self._max_file_idx = 0
+        self.show_up_to(0)
 
     @property
     def max_file_idx(self) -> int:
-        return self._max_file_idx
+        return max(self._history, default=0)
 
     # kept for backward compat (used by old signal path)
     def update_from_result(self, result, file_idx: int = 0) -> None:
@@ -135,48 +119,56 @@ class TrackPlotWidget(QWidget):
     # Internal
     # ------------------------------------------------------------------
 
-    def _paint_obs(self, obs: _Obs) -> None:
-        fish_id, x, y, freq, std_x, std_y = obs
-        col = _color(fish_id)
+    def _redraw(self) -> None:
+        if self._scope.currentIndex() == 0:
+            indices = [self._file_idx] if self._file_idx in self._history else []
+        else:
+            indices = sorted(i for i in self._history if i <= self._file_idx)
 
-        if fish_id not in self._tracks:
-            pen    = pg.mkPen(color=col, width=2)
-            brush  = pg.mkBrush(color=col)
-            line   = pg.PlotDataItem(pen=pen, name=f"Fish {fish_id}")
-            scatter = pg.ScatterPlotItem(symbol="o", size=8,
-                                         brush=brush, pen=pg.mkPen(None))
-            self._plot.addItem(line)
-            self._plot.addItem(scatter)
-            self._tracks[fish_id] = {
-                "line": line, "scatter": scatter,
-                "pys": [], "pxs": [],   # screen coords
-                "err_items": [],
-            }
+        paths = defaultdict(list)
+        for idx in indices:
+            result = self._history[idx]
+            for fish in result.fish:
+                segments = fish.get("trajectory")
+                if segments is None:  # Older results contain only one position.
+                    segments = [np.array([[np.nan, fish["x"], fish["y"]]])]
+                for segment in segments:
+                    if len(segment):
+                        paths[fish["id"]].append((result.filename, segment))
 
-        entry = self._tracks[fish_id]
-        entry["pys"].append(y)   # tank Y → screen horizontal
-        entry["pxs"].append(x)   # tank X → screen vertical
-
-        pys, pxs = entry["pys"], entry["pxs"]
-        entry["line"].setData(x=pys, y=pxs)
-        entry["scatter"].setData(x=[pys[-1]], y=[pxs[-1]])
-
-        if std_x > 0 or std_y > 0:
-            r, g, b, _ = col
-            ep = pg.mkPen(color=(r, g, b, 100), width=1, style=Qt.DashLine)
-            eh = pg.PlotDataItem(x=[y - std_y, y + std_y], y=[x,       x      ], pen=ep)
-            ev = pg.PlotDataItem(x=[y,         y        ], y=[x - std_x, x + std_x], pen=ep)
-            self._plot.addItem(eh)
-            self._plot.addItem(ev)
-            entry["err_items"].extend([eh, ev])
-
-    def _clear_plot_items(self) -> None:
-        for entry in self._tracks.values():
-            self._plot.removeItem(entry["line"])
-            self._plot.removeItem(entry["scatter"])
-            for item in entry["err_items"]:
+        for fish_id in self._tracks.keys() - paths.keys():
+            for item in self._tracks.pop(fish_id):
                 self._plot.removeItem(item)
-        self._tracks.clear()
+
+        for fish_id, segments in paths.items():
+            color = track_color(fish_id)
+            if fish_id not in self._tracks:
+                line = self._plot.plot(pen=pg.mkPen(color, width=2), name=f"Fish {fish_id}")
+                starts = pg.ScatterPlotItem(symbol="o", size=12, brush=pg.mkBrush(None),
+                                            pen=pg.mkPen(color, width=2), hoverable=True)
+                ends = pg.ScatterPlotItem(symbol="o", size=6, brush=pg.mkBrush(color),
+                                          pen=None, hoverable=True)
+                self._plot.addItem(starts)
+                self._plot.addItem(ends)
+                self._tracks[fish_id] = line, starts, ends
+            line, starts, ends = self._tracks[fish_id]
+            pieces, first_points, last_points = [], [], []
+            for filename, segment in segments:
+                # The horizontal map axis is tank Y and the vertical axis is tank X.
+                pieces.extend((segment[:, [2, 1]], [[np.nan, np.nan]]))
+                for points, row, kind in ((first_points, segment[0], "Start"),
+                                          (last_points, segment[-1], "End")):
+                    time, x, y = row
+                    when = f" at {time:.3f} s" if np.isfinite(time) else ""
+                    points.append(dict(pos=(y, x), data=f"Fish {fish_id} {kind}: {filename}{when}"))
+            xy = np.concatenate(pieces)
+            line.setData(xy[:, 0], xy[:, 1], connect="finite")
+            starts.setData(spots=first_points, tip=self._endpoint_tip)
+            ends.setData(spots=last_points, tip=self._endpoint_tip)
+
+    @staticmethod
+    def _endpoint_tip(x, y, data):
+        return f"{data}\\nX {y:.1f} cm, Y {x:.1f} cm"
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +225,7 @@ class FreqPlotWidget(QWidget):
     # ------------------------------------------------------------------
 
     def _paint(self, file_idx: int, fish_id: int, freq: float) -> None:
-        col = _color(fish_id)
+        col = track_color(fish_id)
         if fish_id not in self._tracks:
             pen    = pg.mkPen(color=col, width=2)
             brush  = pg.mkBrush(color=col)

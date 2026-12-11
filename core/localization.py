@@ -4,6 +4,27 @@ import numpy as np
 from scipy.spatial.distance import cdist
 
 
+def estimate_trajectory(samples: np.ndarray, x: np.ndarray, y: np.ndarray,
+                        fs: float) -> list[np.ndarray]:
+    """Summarize one fish's chronological EOD locations in half-second bins.
+
+    Each segment contains rows of (seconds within WAV, tank X, tank Y).
+    A detection gap longer than the bin width starts a new segment.
+    """
+    if not len(samples):
+        return []
+    width = 0.5
+    times = samples / fs
+    bins = np.floor(times / width).astype(np.int64)
+    gaps = np.diff(times) > width
+    starts = np.r_[0, 1 + np.flatnonzero((np.diff(bins) != 0) | gaps)]
+    observations = np.column_stack((times, x, y))
+    medians = np.array([np.median(group, axis=0)
+                        for group in np.split(observations, starts[1:])])
+    segment_starts = np.searchsorted(starts, 1 + np.flatnonzero(gaps))
+    return np.split(medians, segment_starts)
+
+
 def build_spatial_grid(xlim: tuple = (0, 80),
                        ylim: tuple = (0, 120),
                        step: float = 1.0) -> np.ndarray:
@@ -17,8 +38,12 @@ def build_spatial_grid(xlim: tuple = (0, 80),
     Returns:
         xy_grid: (nGrid x 2) array of [x, y] positions in cm.
     """
-    xs = np.arange(xlim[0], xlim[1] + step, step)
-    ys = np.arange(ylim[0], ylim[1] + step, step)
+    if step <= 0:
+        raise ValueError("Grid resolution must be positive")
+    xs = np.arange(*xlim, step)
+    ys = np.arange(*ylim, step)
+    xs = np.append(xs[xs < xlim[1]], xlim[1])
+    ys = np.append(ys[ys < ylim[1]], ylim[1])
     xg, yg = np.meshgrid(xs, ys)
     return np.column_stack([xg.ravel(), yg.ravel()])
 
@@ -93,6 +118,11 @@ def localize_events(snaps: np.ndarray,
     row_sums = vals.sum(axis=1, keepdims=True)
     row_sums[row_sums == 0] = np.finfo(float).eps
     vals /= row_sums                                       # per-event normalise
-    weighted = np.einsum('ij,jk->ik', vals, W_proto)       # (E x nGrid) – avoids BLAS crash
-    k_max = np.argmax(weighted, axis=1)
+    # Limit the temporary score matrix to roughly 16 MiB for the default grid.
+    batch_size = max(1, 2_000_000 // len(xy_grid))
+    k_max = np.empty(len(vals), dtype=np.intp)
+    for start in range(0, len(vals), batch_size):
+        stop = start + batch_size
+        weighted = np.einsum('ij,jk->ik', vals[start:stop], W_proto)
+        k_max[start:stop] = np.argmax(weighted, axis=1)
     return xy_grid[k_max, 0], xy_grid[k_max, 1]

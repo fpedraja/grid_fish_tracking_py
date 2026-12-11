@@ -16,9 +16,9 @@ from pipeline import FishTrackingConfig
 def _dspin(val: float, lo: float, hi: float,
            step: float = 0.5, dec: int = 3) -> QDoubleSpinBox:
     w = QDoubleSpinBox()
+    w.setDecimals(dec)
     w.setRange(lo, hi)
     w.setSingleStep(step)
-    w.setDecimals(dec)
     w.setValue(val)
     return w
 
@@ -37,8 +37,7 @@ class ParamsPanel(QScrollArea):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWidgetResizable(True)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setMinimumWidth(260)
+        self.setMinimumWidth(276)
         self.setMaximumWidth(320)
 
         inner = QWidget()
@@ -48,7 +47,8 @@ class ParamsPanel(QScrollArea):
 
         # ---- Signal processing ----
         grp, form = self._group("Signal Processing")
-        cfg = FishTrackingConfig()
+        cfg = FishTrackingConfig(min_pk_height=0.0005, eps_phys=5.0, within_file_gap_s=20.0,
+                                 hard_gate_f=6.0, freq_drift_1m=0.8)
 
         # ---- Notch filter ----
         ngrp, nform = self._group("Notch Filter")
@@ -71,7 +71,7 @@ class ParamsPanel(QScrollArea):
 
         # ---- Peak detection ----
         grp, form = self._group("Peak Detection")
-        self.min_pk_height = _dspin(cfg.min_pk_height, 1e-6, 10.0, 0.001, 5)
+        self.min_pk_height = _dspin(cfg.min_pk_height, 1e-6, 10.0, 0.001, 6)
         self.mpd_ms        = _dspin(cfg.mpd_ms, 0.5, 50.0, 0.5, 1)
         self.merge_ms      = _dspin(cfg.merge_ms, 0.5, 20.0, 0.5, 1)
         form.addRow("Min peak height:", self.min_pk_height)
@@ -94,9 +94,11 @@ class ParamsPanel(QScrollArea):
         gform.addRow(self.electrode_table)
 
         electrode_btns = QHBoxLayout()
-        add_btn = QPushButton("+ Electrode")
+        add_btn = QPushButton("Add")
+        add_btn.setAccessibleName("Add electrode")
         add_btn.clicked.connect(lambda: self._add_electrode_row(0.0, 0.0))
-        remove_btn = QPushButton("− Electrode")
+        remove_btn = QPushButton("Remove")
+        remove_btn.setAccessibleName("Remove selected electrode")
         remove_btn.clicked.connect(self._remove_selected_electrode)
         electrode_btns.addWidget(add_btn)
         electrode_btns.addWidget(remove_btn)
@@ -115,8 +117,8 @@ class ParamsPanel(QScrollArea):
         # ---- Localization ----
         lgrp, lform = self._group("Localization")
         self.loc_method = QComboBox()
-        self.loc_method.addItem("Gaussian grid (argmax)", "gaussian_grid")
-        self.loc_method.addItem("Weighted centroid (Henninger 2020)", "weighted_centroid")
+        self.loc_method.addItem("Gaussian grid", "gaussian_grid")
+        self.loc_method.addItem("Weighted centroid", "weighted_centroid")
         self.top_n_electrodes = _ispin(cfg.top_n_electrodes, 1, 8, 1)
         lform.addRow("Method:", self.loc_method)
         lform.addRow("Top N electrodes:", self.top_n_electrodes)
@@ -136,6 +138,16 @@ class ParamsPanel(QScrollArea):
         form.addRow("Min samples:", self.min_pts)
         layout.addWidget(grp)
 
+        grp, form = self._group("Within-file ID linking")
+        self.within_file_gap = _dspin(cfg.within_file_gap_s, 0, 3600, 1, 1)
+        self.within_file_gap.setSpecialValueText("Off")
+        self.within_file_gap.setToolTip("Longest gap between successive spatial clusters of the same fish.")
+        self.within_file_speed = _dspin(cfg.within_file_speed, 0, 1000, 5, 1)
+        self.within_file_speed.setToolTip("Allowed endpoint distance = Eps + speed × gap. Rate agreement uses Hard gate freq.")
+        form.addRow("Max gap (s):", self.within_file_gap)
+        form.addRow("Max speed (cm/s):", self.within_file_speed)
+        layout.addWidget(grp)
+
         # ---- Cluster filters ----
         grp, form = self._group("Cluster Filters")
         self.min_events_for_fish    = _ispin(cfg.min_events_for_fish, 10, 100000, 50)
@@ -151,9 +163,15 @@ class ParamsPanel(QScrollArea):
         layout.addWidget(grp)
 
         # ---- Tracker association gates ----
-        grp, form = self._group("Tracker Association Gates")
+        grp, form = self._group("Tracker Gates")
+        self.link_file_boundaries = QCheckBox("Link EODs across files")
+        self.link_file_boundaries.setChecked(cfg.link_file_boundaries)
+        self.link_file_boundaries.setToolTip(
+            "Keep the fish ID when the last and first pulses of adjacent files "
+            "agree in timing, position, rate and relative channel amplitudes.")
+        form.addRow(self.link_file_boundaries)
         self.hard_gate_pos = _dspin(60.0,  1.0, 200.0, 5.0, 1)
-        self.hard_gate_f   = _dspin(2.0,   0.1,  20.0, 0.5, 2)
+        self.hard_gate_f   = _dspin(cfg.hard_gate_f, 0.1, 20.0, 0.5, 2)
         self.sig_gate      = _dspin(0.35,  0.0,   1.0, 0.05, 2)
         self.max_miss      = _ispin(10,    1,    100,   1)
         self.dt            = _dspin(cfg.dt, 1.0, 3600.0, 1.0, 1)
@@ -177,6 +195,8 @@ class ParamsPanel(QScrollArea):
         layout.addWidget(grp)
 
         layout.addStretch()
+        for label in inner.findChildren(QLabel):
+            label.setWordWrap(True)
         self.setWidget(inner)
 
     # ------------------------------------------------------------------
@@ -194,6 +214,8 @@ class ParamsPanel(QScrollArea):
         cfg.sigma_spatial        = self.sigma_spatial.value()
         cfg.eps_phys             = self.eps_phys.value()
         cfg.min_pts              = self.min_pts.value()
+        cfg.within_file_gap_s    = self.within_file_gap.value()
+        cfg.within_file_speed    = self.within_file_speed.value()
         cfg.min_events_for_fish    = self.min_events_for_fish.value()
         cfg.min_events_per_cluster = self.min_events_per_cluster.value()
         cfg.min_dur_per_cluster    = self.min_dur.value()
@@ -204,6 +226,7 @@ class ParamsPanel(QScrollArea):
         cfg.wander_1min          = self.wander_1min.value()
         cfg.freq_drift_1m        = self.freq_drift_1m.value()
         cfg.hard_gate_pos        = self.hard_gate_pos.value()
+        cfg.link_file_boundaries = self.link_file_boundaries.isChecked()
         cfg.hard_gate_f          = self.hard_gate_f.value()
         cfg.sig_gate             = self.sig_gate.value()
         cfg.max_miss             = self.max_miss.value()
@@ -250,7 +273,8 @@ class ParamsPanel(QScrollArea):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(4)
         h.addWidget(a)
-        h.addWidget(QLabel("–"))
+        a.setAccessibleName("Minimum")
+        b.setAccessibleName("Maximum")
         h.addWidget(b)
         return w
 
@@ -259,6 +283,7 @@ class ParamsPanel(QScrollArea):
     def _group(title: str) -> tuple:
         grp  = QGroupBox(title)
         form = QFormLayout(grp)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
         form.setSpacing(4)
-        form.setContentsMargins(8, 4, 8, 8)
+        form.setContentsMargins(4, 4, 4, 8)
         return grp, form

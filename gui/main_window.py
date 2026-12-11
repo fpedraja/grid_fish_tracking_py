@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import os
+from html import escape
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile
 
 import numpy as np
 import pandas as pd
@@ -10,23 +13,21 @@ from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QPushButton, QLabel, QLineEdit, QFileDialog,
     QProgressBar, QTabWidget, QTextEdit, QSplitter,
-    QMessageBox, QStatusBar, QMenuBar, QAction, QSlider,
+    QMessageBox, QStatusBar, QMenuBar, QAction, QSlider, QSizePolicy, QSpinBox,
 )
-from PyQt5.QtCore import Qt, QTimer
-from PyQt5.QtGui import QFont, QColor
+from PyQt5.QtCore import Qt, QSignalBlocker, QTimer
 
+from gui import __version__
 from gui.params_panel import ParamsPanel
 from gui.plot_widget import TrackPlotWidget, FreqPlotWidget
 from gui.results_table import ResultsTable
 from gui.signal_viewer import SignalViewer
 from gui.umap_widget import ClusterScatterWidget
 from worker import ProcessingWorker
-from loader_worker import SignalLoaderWorker
-from pipeline import FileResult, FishTrackingConfig
+from pipeline import FileResult, FishTrackingConfig, list_wav_files
 
 
 _DARK_TEXT  = "#e0e0e0"
-_ACCENT     = "#61afef"
 _BTN_START  = "#98c379"
 _BTN_STOP   = "#e06c75"
 _BTN_EXPORT = "#c678dd"
@@ -35,17 +36,19 @@ _BTN_EXPORT = "#c678dd"
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Electric Fish Tracker")
-        self.resize(1300, 800)
+        self.setWindowTitle(f"Electric Fish Tracker v{__version__}")
+        available = self.screen().availableGeometry()
+        self.resize(min(1300, available.width() - 24),
+                    min(800, available.height() - 48))
 
         self._worker:        ProcessingWorker | None = None
-        self._loader:        SignalLoaderWorker | None = None
         self._results:       list[FileResult] = []
         self._df:            pd.DataFrame | None = None
         self._folder:        str = ""
-        self._file_list:     list[str] = []      # ordered wav filenames
-        self._file_idx_map:  dict[str, int] = {} # fname → file_idx (1-based)
-        self._last_config:   FishTrackingConfig | None = None
+        self._preview_dir: TemporaryDirectory | None = None
+        self._closing = False
+        self._scrub_timer = QTimer(self, interval=80, singleShot=True)
+        self._scrub_timer.timeout.connect(self._show_selected_file)
 
         self._build_menu()
         self._build_ui()
@@ -60,7 +63,7 @@ class MainWindow(QMainWindow):
         self.setMenuBar(mb)
         file_menu = mb.addMenu("File")
 
-        act_open = QAction("Open Folder…", self)
+        self._act_open = act_open = QAction("Open Folder…", self)
         act_open.setShortcut("Ctrl+O")
         act_open.triggered.connect(self._browse_folder)
         file_menu.addAction(act_open)
@@ -91,27 +94,22 @@ class MainWindow(QMainWindow):
         self._folder_edit.setPlaceholderText("Select WAV folder…")
         self._folder_edit.setReadOnly(True)
 
-        btn_browse = QPushButton("Browse…")
-        btn_browse.setFixedWidth(90)
+        self._btn_browse = btn_browse = QPushButton("Browse…")
         btn_browse.clicked.connect(self._browse_folder)
 
         self._btn_start = QPushButton("▶  Start")
-        self._btn_start.setFixedWidth(100)
         self._btn_start.clicked.connect(self._start_processing)
         self._btn_start.setEnabled(False)
 
         self._btn_stop = QPushButton("■  Stop")
-        self._btn_stop.setFixedWidth(100)
         self._btn_stop.clicked.connect(self._stop_processing)
         self._btn_stop.setEnabled(False)
 
         self._btn_export = QPushButton("⬇  Export CSV")
-        self._btn_export.setFixedWidth(120)
         self._btn_export.clicked.connect(self._export_csv)
         self._btn_export.setEnabled(False)
 
         self._btn_clear = QPushButton("✕  Clear")
-        self._btn_clear.setFixedWidth(80)
         self._btn_clear.clicked.connect(self._clear_results)
 
         top.addWidget(QLabel("Folder:"))
@@ -128,7 +126,27 @@ class MainWindow(QMainWindow):
         self._progress.setTextVisible(True)
         self._progress.setFormat("%v / %m files  (%p%)")
         self._progress.setValue(0)
-        root.addWidget(self._progress)
+        run_row = QHBoxLayout()
+        self._first_file = QSpinBox()
+        self._last_file = QSpinBox()
+        self._first_file.setRange(1, 1)
+        self._last_file.setRange(0, 0)
+        self._last_file.setSpecialValueText("Last")
+        for box, name in ((self._first_file, "First file"), (self._last_file, "Last file")):
+            box.setAccessibleName(name)
+            box.setToolTip("Inclusive file number in alphabetical WAV filename order")
+            box.setEnabled(False)
+        run_row.addWidget(QLabel("Files"))
+        run_row.addWidget(self._first_file)
+        run_row.addWidget(QLabel("to"))
+        run_row.addWidget(self._last_file)
+        run_row.addWidget(self._progress, stretch=1)
+        self._btn_pause = QPushButton("Pause")
+        self._btn_pause.setCheckable(True)
+        self._btn_pause.setEnabled(False)
+        self._btn_pause.clicked.connect(self._toggle_pause)
+        run_row.addWidget(self._btn_pause)
+        root.addLayout(run_row)
 
         # ---- Main splitter: params | content ----
         splitter = QSplitter(Qt.Horizontal)
@@ -142,7 +160,7 @@ class MainWindow(QMainWindow):
         # Tab 0 – Log
         self._log = QTextEdit()
         self._log.setReadOnly(True)
-        self._log.setFont(QFont("Consolas", 9))
+        self._log.setStyleSheet("font-family: Consolas;")
         self._tabs.addTab(self._log, "Log")
 
         # Tab 1 – Results table
@@ -183,13 +201,14 @@ class MainWindow(QMainWindow):
         self._file_slider.setMaximum(0)
         self._file_slider.setValue(0)
         self._file_slider.setEnabled(False)
-        self._file_slider.valueChanged.connect(self._on_file_slider)
+        self._file_slider.valueChanged.connect(lambda _: self._scrub_timer.start())
         self._file_name_label = QLabel("")
-        self._file_name_label.setStyleSheet("color:#abb2bf; font-size:8pt;")
+        self._file_name_label.setStyleSheet("color:#abb2bf;")
+        self._file_name_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         fslider_row.addWidget(self._file_pos_label)
         fslider_row.addWidget(self._file_slider, stretch=1)
-        fslider_row.addWidget(self._file_name_label)
         left_layout.addLayout(fslider_row)
+        left_layout.addWidget(self._file_name_label)
 
         viz_splitter.addWidget(left_pane)
 
@@ -197,9 +216,15 @@ class MainWindow(QMainWindow):
         right_pane = QSplitter(Qt.Vertical)
 
         self._signal_viewer = SignalViewer()
+        detector = self._signal_viewer.detector
+        detector.threshold_picked.connect(self._params.min_pk_height.setValue)
+        self._params.min_pk_height.valueChanged.connect(self._sync_detector)
+        self._params.mpd_ms.valueChanged.connect(self._sync_detector)
+        self._sync_detector()
         right_pane.addWidget(self._signal_viewer)
 
         self._umap_widget = ClusterScatterWidget()
+        self._signal_viewer.track_colors_changed.connect(self._umap_widget.set_track_colors)
         right_pane.addWidget(self._umap_widget)
         right_pane.setSizes([400, 300])
 
@@ -207,6 +232,7 @@ class MainWindow(QMainWindow):
         viz_splitter.setSizes([440, 760])
 
         combined_layout.addWidget(viz_splitter)
+        self._tracks_tab = combined
         self._tabs.addTab(combined, "Tracks & Signals")
 
         splitter.addWidget(self._tabs)
@@ -226,138 +252,231 @@ class MainWindow(QMainWindow):
     def _browse_folder(self) -> None:
         folder = QFileDialog.getExistingDirectory(self, "Select WAV folder",
                                                   self._folder or "")
-        if folder:
-            self._folder = folder
-            self._folder_edit.setText(folder)
-            self._btn_start.setEnabled(True)
-            self._log_msg(f"Folder: {folder}")
-            n = len([f for f in os.listdir(folder) if f.lower().endswith(".wav")])
-            self._status_label.setText(f"{n} WAV files found")
-            # Push sensor positions and tank bounds to the plot
-            cfg = self._params.to_config()
-            self._plot.set_sensors(cfg.xy_meas)
-            self._plot.set_bounds(cfg.xlim, cfg.ylim)
+        if not folder:
+            return
+        try:
+            count = len(list_wav_files(folder))
+        except OSError as exc:
+            QMessageBox.warning(self, "Cannot open folder", str(exc))
+            return
+        if folder != self._folder:
+            self._clear_results()
+            self._first_file.setValue(1)
+            self._last_file.setValue(0)
+        self._first_file.setMaximum(max(1, count))
+        self._last_file.setMaximum(count)
+        self._first_file.setEnabled(bool(count))
+        self._last_file.setEnabled(bool(count))
+        self._folder = folder
+        self._folder_edit.setText(folder)
+        self._btn_start.setEnabled(bool(count))
+        self._log_msg(f"Folder: {folder}")
+        self._status_label.setText(f"{count} WAV files found")
 
     # ------------------------------------------------------------------
     # Processing
     # ------------------------------------------------------------------
 
     def _start_processing(self) -> None:
-        if not self._folder:
-            QMessageBox.warning(self, "No folder", "Please select a WAV folder first.")
+        if not self._folder or self._worker is not None:
+            return
+        try:
+            files = list_wav_files(self._folder)
+            count = len(files)
+            if not count:
+                raise ValueError("No WAV files found in the selected folder.")
+            first = self._first_file.value()
+            last = self._last_file.value() or count
+            self._first_file.setMaximum(count)
+            self._last_file.setMaximum(count)
+            if not 1 <= first <= last <= count:
+                raise ValueError(f"Choose a file range from 1 to {count}, with the first file at or before the last.")
+            recordings = tuple(enumerate(files[first - 1:last], start=first))
+            preview_dir = TemporaryDirectory(prefix="fish-tracker-")
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Cannot start processing", str(exc))
             return
 
+        self._clear_results()
+        self._preview_dir = preview_dir
         cfg = self._params.to_config()
-        self._last_config = cfg
         self._plot.set_sensors(cfg.xy_meas)
-        self._plot.set_bounds(cfg.xlim, cfg.ylim)
+        if all(lo < hi for lo, hi in (cfg.xlim, cfg.ylim)):
+            self._plot.set_bounds(cfg.xlim, cfg.ylim)
+        self._progress.setMaximum(len(recordings))
+        self._tabs.setCurrentWidget(self._log)
 
-        # Count files to set progress max
-        wav_files = sorted(f for f in os.listdir(self._folder) if f.lower().endswith(".wav"))
-        self._file_list = wav_files
-        self._file_idx_map = {f: i for i, f in enumerate(wav_files)}
-        self._progress.setMaximum(len(wav_files))
-        self._progress.setValue(0)
-
-        self._worker = ProcessingWorker(self._folder, cfg, parent=self)
+        self._worker = ProcessingWorker(self._folder, cfg, parent=self,
+                                        preview_dir=Path(preview_dir.name), recordings=recordings)
         self._worker.progress.connect(self._on_progress)
         self._worker.file_done.connect(self._on_file_done)
-        self._worker.signal_ready.connect(self._on_signal_ready)
-        self._worker.cluster_ready.connect(self._on_cluster_ready)
         self._worker.finished_ok.connect(self._on_finished)
         self._worker.error.connect(self._on_error)
+        self._worker.paused.connect(self._on_paused)
+        self._worker.finished.connect(self._on_worker_exit)
 
-        self._btn_start.setEnabled(False)
+        self._set_processing(True)
         self._btn_stop.setEnabled(True)
-        self._params.setEnabled(False)
         self._status_label.setText("Processing…")
-        self._log_msg("=== Processing started ===")
-
+        self._log_msg(f"Processing files {first}–{last} of {count}: {recordings[0][1]} to {recordings[-1][1]}")
+        self._log_msg(f"Run settings: Min peak height {cfg.min_pk_height:.6f}, "
+                      f"Eps {cfg.eps_phys:g} cm, within-file gap {cfg.within_file_gap_s:g} s, "
+                      f"max speed {cfg.within_file_speed:g} cm/s, frequency gate {cfg.hard_gate_f:g} Hz.")
         self._worker.start()
 
+    def _sync_detector(self) -> None:
+        self._signal_viewer.detector.set_parameters(
+            self._params.min_pk_height.value(), self._params.mpd_ms.value())
+
+    def _set_processing(self, active: bool) -> None:
+        self._act_open.setEnabled(not active)
+        self._btn_browse.setEnabled(not active)
+        self._btn_start.setEnabled(not active)
+        self._btn_clear.setEnabled(not active)
+        self._first_file.setEnabled(not active)
+        self._last_file.setEnabled(not active)
+        self._btn_pause.setChecked(False)
+        self._btn_pause.setText("Pause")
+        self._btn_pause.setEnabled(active)
+        self._params.setEnabled(not active)
+        self._signal_viewer.detector.setEnabled(not active)
+        self._file_slider.setEnabled(not active and bool(self._results))
+
+    def _toggle_pause(self, pause: bool) -> None:
+        if self._worker is None or self._worker.stopped:
+            return
+        if pause:
+            self._btn_pause.setEnabled(False)
+            self._status_label.setText("Pausing at the next file boundary…")
+        else:
+            self._btn_pause.setText("Pause")
+            self._file_slider.setEnabled(False)
+            if (self._scrub_timer.isActive()
+                    or self._file_slider.value() != self._file_slider.maximum()):
+                self._file_slider.setValue(self._file_slider.maximum())
+                self._scrub_timer.stop()
+                self._show_selected_file()
+            self._status_label.setText("Processing…")
+            self._log_msg("Resumed")
+        self._worker.set_paused(pause)
+
+    def _on_paused(self) -> None:
+        if self._worker is None or self._worker.stopped:
+            return
+        self._btn_pause.setText("Resume")
+        self._btn_pause.setEnabled(True)
+        self._file_slider.setEnabled(bool(self._results))
+        msg = f"Paused after {len(self._results)} of {self._progress.maximum()} files."
+        self._status_label.setText(msg)
+        self._log_msg(msg)
+
     def _stop_processing(self) -> None:
-        if self._worker and self._worker.isRunning():
+        if self._worker is not None:
             self._worker.stop()
-            self._log_msg("Stop requested – waiting for current file…")
+            self._log_msg("Stop requested. Finishing the current file.")
+            self._status_label.setText("Stopping…")
             self._btn_stop.setEnabled(False)
+            self._btn_pause.setEnabled(False)
 
     # ------------------------------------------------------------------
-    # Worker signals
+    # Worker signals and file previews
     # ------------------------------------------------------------------
 
     def _on_progress(self, file_idx: int, total: int,
                      fname: str, msg) -> None:
-        self._progress.setValue(file_idx + 1)
+        self._progress.setMaximum(total)
         if msg:
             self._log_msg(f"  [{file_idx+1}/{total}] {fname}: {msg}", color="#e5c07b")
         else:
             self._log_msg(f"[{file_idx+1}/{total}] {fname}")
 
     def _on_file_done(self, result: FileResult) -> None:
+        file_idx = len(self._results)
         self._results.append(result)
+        self._progress.setValue(file_idx + 1)
         self._results_table.add_result(result)
-        file_idx = self._file_idx_map.get(result.filename, len(self._results) - 1)
-        self._plot.record(file_idx, result)
-        self._freq_plot.record(file_idx, result)
-        # Update file slider range and move to latest
-        self._file_slider.setMaximum(self._plot.max_file_idx)
-        self._file_slider.setEnabled(True)
-        self._file_slider.setValue(file_idx)
-        # Switch to combined tab on first result
-        if len(self._results) == 1:
-            self._tabs.setCurrentIndex(2)
+        self._plot.record(result.file_number - 1, result)
+        self._freq_plot.record(result.file_number - 1, result)
+        with QSignalBlocker(self._file_slider):
+            self._file_slider.setMaximum(file_idx)
+            self._file_slider.setValue(file_idx)
+        self._show_file(file_idx)
+        if file_idx == 0:
+            self._tabs.setCurrentWidget(self._tracks_tab)
 
-    def _on_signal_ready(self, fs: float, snippet, event_times_sec, labels, fname: str) -> None:
-        self._signal_viewer.set_data(fs, snippet, event_times_sec, labels, fname)
+    def _show_selected_file(self) -> None:
+        file_idx = self._file_slider.value()
+        if file_idx < len(self._results):
+            folder_idx = self._results[file_idx].file_number - 1
+            self._plot.show_up_to(folder_idx)
+            self._freq_plot.show_up_to(folder_idx)
+            self._show_file(file_idx)
 
-    def _on_cluster_ready(self, snaps, labels, fname: str) -> None:
-        self._umap_widget.update_data(snaps, labels, fname)
+    def _show_file(self, file_idx: int) -> None:
+        result = self._results[file_idx]
+        fname = result.filename
+        self._file_pos_label.setText(str(result.file_number))
+        self._file_name_label.setText(fname)
+        self._file_name_label.setToolTip(f"{fname}\n{result.message}" if result.message else fname)
+        self._umap_widget.clear_data("No accepted clusters")
+        if result.fs is None:
+            self._signal_viewer.clear_data(result.message or "Signal unavailable")
+            return
 
-    def _on_file_slider(self, val: int) -> None:
-        """Scrub the track plot and signal viewer to file index val."""
-        self._plot.show_up_to(val)
-        self._freq_plot.show_up_to(val)
-        # Update label
-        if val < len(self._file_list):
-            fname = self._file_list[val]
-            self._file_pos_label.setText(f"{val + 1}")
-            self._file_name_label.setText(fname)
-        else:
-            fname = ""
-            self._file_pos_label.setText(str(val + 1))
-
-        # Load signals for this file in background
-        if fname and self._folder and self._last_config:
-            fpath = os.path.join(self._folder, fname)
-            if os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
-                if self._loader and self._loader.isRunning():
-                    self._loader.terminate()
-                    self._loader.wait()
-                self._loader = SignalLoaderWorker(fpath, fname,
-                                                  self._last_config, parent=self)
-                self._loader.signal_ready.connect(self._on_signal_ready)
-                self._loader.error.connect(lambda e: self._log_msg(f"Loader: {e}", color=_BTN_STOP))
-                self._loader.start()
+        try:
+            preview_path = Path(self._preview_dir.name) / f"{file_idx}.npz"
+            with np.load(preview_path, allow_pickle=False) as preview:
+                tracks = {k: f["id"] for f in result.fish
+                          for k in f.get("spatial_labels", [f["cluster_label"]])}
+                self._signal_viewer.set_data(preview["fs"].item(), preview["snippet"],
+                                             preview["event_times"], preview["event_labels"], fname,
+                                             envelope=preview.get("envelope"),
+                                             windows=preview.get("eod_windows"),
+                                             samples=preview.get("eod_samples"),
+                                             labels=preview.get("eod_labels"),
+                                             recording_samples=preview.get("recording_samples"),
+                                             tracks=tracks)
+                if "snaps" in preview:
+                    self._umap_widget.update_data(preview["snaps"], preview["cluster_labels"], fname, tracks)
+        except (OSError, ValueError, KeyError, BadZipFile) as exc:
+            self._signal_viewer.clear_data("Signal preview unavailable")
+            self._log_msg(f"Preview unavailable for {fname}: {exc}", color=_BTN_STOP)
 
     def _on_finished(self, df: pd.DataFrame) -> None:
         self._df = df
-        self._btn_start.setEnabled(True)
-        self._btn_stop.setEnabled(False)
         self._btn_export.setEnabled(not df.empty)
-        self._params.setEnabled(True)
-        n_fish = df["track_id"].nunique() if not df.empty else 0
-        msg = (f"Done – {len(self._results)} files processed, "
-               f"{n_fish} unique fish tracked.")
-        self._log_msg(f"=== {msg} ===", color=_BTN_START)
+        n_tracks = df["track_id"].nunique()
+        n_processed = sum(result.fs is not None for result in self._results)
+        n_skipped = len(self._results) - n_processed
+        state = "Stopped" if self._worker.stopped else "Done"
+        msg = f"{state} — {n_processed} files analyzed, {n_skipped} skipped, {n_tracks} tracks."
+        self._log_msg(msg, color=_BTN_START)
         self._status_label.setText(msg)
 
     def _on_error(self, tb: str) -> None:
-        self._btn_start.setEnabled(True)
-        self._btn_stop.setEnabled(False)
-        self._params.setEnabled(True)
         self._log_msg(f"ERROR:\n{tb}", color=_BTN_STOP)
-        self._status_label.setText("Error – see Log tab")
-        QMessageBox.critical(self, "Processing error", tb[:500])
+        self._status_label.setText("Processing error")
+        self._tabs.setCurrentWidget(self._log)
+
+    def _on_worker_exit(self) -> None:
+        self._worker.deleteLater()
+        self._worker = None
+        self._set_processing(False)
+        self._btn_stop.setEnabled(False)
+        if self._closing:
+            self.close()
+
+    def closeEvent(self, event) -> None:
+        if self._worker is not None:
+            self._closing = True
+            self._stop_processing()
+            event.ignore()
+            return
+        self._scrub_timer.stop()
+        if self._preview_dir is not None:
+            self._preview_dir.cleanup()
+            self._preview_dir = None
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------
     # Export
@@ -373,7 +492,11 @@ class MainWindow(QMainWindow):
             "CSV files (*.csv)"
         )
         if path:
-            self._df.to_csv(path, index=False)
+            try:
+                self._df.to_csv(path, index=False)
+            except OSError as exc:
+                QMessageBox.warning(self, "CSV export failed", str(exc))
+                return
             self._log_msg(f"Exported → {path}", color=_BTN_EXPORT)
 
     # ------------------------------------------------------------------
@@ -381,7 +504,13 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _clear_results(self) -> None:
+        self._scrub_timer.stop()
+        if self._preview_dir is not None:
+            self._preview_dir.cleanup()
+            self._preview_dir = None
         self._results.clear()
+        self._signal_viewer.clear_data()
+        self._umap_widget.clear_data()
         self._df = None
         self._results_table.clear_results()
         self._plot.clear_all()
@@ -389,11 +518,12 @@ class MainWindow(QMainWindow):
         self._log.clear()
         self._progress.setValue(0)
         self._btn_export.setEnabled(False)
-        self._file_slider.setMaximum(0)
-        self._file_slider.setValue(0)
+        with QSignalBlocker(self._file_slider):
+            self._file_slider.setMaximum(0)
         self._file_slider.setEnabled(False)
         self._file_pos_label.setText("—")
-        self._file_name_label.setText("")
+        self._file_name_label.clear()
+        self._file_name_label.setToolTip("")
         self._status_label.setText("Cleared")
 
     # ------------------------------------------------------------------
@@ -401,7 +531,8 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _log_msg(self, text: str, color: str = _DARK_TEXT) -> None:
-        self._log.append(f'<span style="color:{color};">{text}</span>')
+        html = escape(text).replace("\n", "<br>")
+        self._log.append(f'<span style="color:{color};">{html}</span>')
 
     # ------------------------------------------------------------------
     # Stylesheet (dark theme – matches existing project)

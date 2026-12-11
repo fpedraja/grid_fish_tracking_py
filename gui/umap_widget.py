@@ -1,11 +1,12 @@
-"""Cluster-identity scatter plot: amplitude fingerprints in 2-D via UMAP or PCA."""
+"""Cluster scatter plot of amplitude fingerprints projected with PCA."""
 
 from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QLabel
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QLabel, QSizePolicy
 from PyQt5.QtCore import Qt
+from gui.plot_widget import track_color
 
 _PALETTE = [
     "#e06c75", "#98c379", "#e5c07b", "#61afef",
@@ -14,7 +15,7 @@ _PALETTE = [
 ]
 
 
-def _rgba(label: int) -> tuple:
+def cluster_color(label: int) -> tuple:
     from PyQt5.QtGui import QColor
     c = QColor(_PALETTE[label % len(_PALETTE)])
     return (c.red(), c.green(), c.blue(), 180)
@@ -33,6 +34,8 @@ class ClusterScatterWidget(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._track_colors = True
+        self._coords = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -41,7 +44,8 @@ class ClusterScatterWidget(QWidget):
         root.setSpacing(2)
 
         self._title = QLabel("EOD Identity Space — awaiting data")
-        self._title.setStyleSheet("color:#abb2bf; font-size:8pt;")
+        self._title.setStyleSheet("color:#abb2bf;")
+        self._title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._title.setAlignment(Qt.AlignCenter)
         root.addWidget(self._title)
 
@@ -56,15 +60,22 @@ class ClusterScatterWidget(QWidget):
         self._plot.setMenuEnabled(False)
         self._plot.hideButtons()
 
+    def clear_data(self, text: str = "EOD Identity Space — awaiting data") -> None:
+        self._coords = None
+        self._plot.clear()
+        self._title.setText(text)
+        self._title.setToolTip(text)
+
     def update_data(self, snaps: np.ndarray, labels: np.ndarray,
-                    fname: str = "") -> None:
+                    fname: str = "", tracks: dict | None = None) -> None:
         """Project snaps to 2-D and scatter, coloured by cluster label.
 
         Args:
             snaps:  (N_events × N_ch) raw amplitude snapshots
             labels: (N_events,) DBSCAN labels (>= 0 = valid cluster, -1 = noise)
         """
-        if len(snaps) < 4:
+        self.clear_data("EOD Identity — too few events or channels for PCA")
+        if min(snaps.shape) < 2:
             return
 
         fp = _normalise_snaps(snaps)
@@ -80,33 +91,50 @@ class ClusterScatterWidget(QWidget):
         # PCA only (UMAP would block the GUI thread for 30+ s on first JIT)
         try:
             from sklearn.decomposition import PCA
-            coords_fit = PCA(n_components=2).fit_transform(fp_fit)
-            method = "PCA"
+            self._coords = PCA(n_components=2).fit_transform(fp_fit)
         except Exception:
             return
 
-        self._plot.clear()
-        unique_labels = sorted(set(int(l) for l in lbl_fit))
-        n_clusters = sum(1 for l in unique_labels if l >= 0)
+        self._sample_labels = lbl_fit
+        self._tracks = tracks
+        self._clusters = np.unique(labels[labels >= 0])
+        self._event_count = len(snaps)
+        self._filename = fname
+        self._draw_groups()
 
-        for lbl in unique_labels:
-            mask = lbl_fit == lbl
+    def set_track_colors(self, enabled: bool) -> None:
+        self._track_colors = enabled
+        if self._coords is not None:
+            self._draw_groups()
+
+    def _draw_groups(self) -> None:
+        self._plot.clear()
+        by_id = self._track_colors and self._tracks is not None
+        labels = self._sample_labels
+        if by_id:
+            labels = np.array([self._tracks.get(k, -1) for k in labels])
+            count = len({self._tracks[k] for k in self._clusters if k in self._tracks})
+            summary = f"{count} fish"
+        else:
+            count = len(self._clusters)
+            summary = f"{count} spatial cluster{'s' if count != 1 else ''}"
+        for lbl in np.unique(labels):
+            mask = labels == lbl
             if lbl < 0:
                 col = (130, 130, 130, 60)
                 size = 3
             else:
-                col = _rgba(lbl)
+                col = track_color(lbl) if by_id else cluster_color(lbl)
                 size = 5
             scatter = pg.ScatterPlotItem(
-                x=coords_fit[mask, 0].tolist(),
-                y=coords_fit[mask, 1].tolist(),
+                x=self._coords[mask, 0],
+                y=self._coords[mask, 1],
                 symbol='o', size=size,
                 brush=pg.mkBrush(*col),
                 pen=pg.mkPen(None),
             )
             self._plot.addItem(scatter)
 
-        src = f"  [{fname}]" if fname else ""
-        self._title.setText(
-            f"EOD Identity ({method})  —  {len(snaps)} events  ·  {n_clusters} cluster(s){src}"
-        )
+        src = f"  [{self._filename}]" if self._filename else ""
+        self._title.setText(f"{summary} · {self._event_count} EODs · PCA{src}")
+        self._title.setToolTip(self._title.text())

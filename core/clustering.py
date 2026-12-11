@@ -18,7 +18,16 @@ def cluster_events_dbscan(X: np.ndarray, Y: np.ndarray,
         labels: (E,) integer labels (-1 = noise).
     """
     coords = np.column_stack([Y, X])          # match MATLAB [Y X] convention
-    return DBSCAN(eps=eps_phys, min_samples=min_pts).fit_predict(coords)
+    # Many events land on the same grid point. Keep their density contribution
+    # without giving DBSCAN an identical neighborhood for every event.
+    points, first, inverse, counts = np.unique(
+        coords, axis=0, return_index=True, return_inverse=True, return_counts=True)
+    order = np.argsort(first)
+    model = DBSCAN(eps=eps_phys, min_samples=min_pts).fit(
+        points[order], sample_weight=counts[order])
+    point_labels = np.empty(len(points), dtype=int)
+    point_labels[order] = model.labels_
+    return point_labels[inverse.ravel()]
 
 
 def compute_cluster_stats(event_times: np.ndarray,
@@ -65,6 +74,105 @@ def compute_cluster_stats(event_times: np.ndarray,
     return stats
 
 
+def _one_continuous_train(samples, x, y, labels, fs, max_gap, max_speed,
+                          position_tolerance, max_rate_difference):
+    """Test a single-train explanation when spatial labels change mid-train."""
+    assigned = np.flatnonzero(labels >= 0)
+    times = samples / fs
+    intervals = np.diff(times[assigned])
+    if not len(intervals) or intervals.max() > max_gap:
+        return False
+
+    # Learn the pulse period from stretches of consecutive events with the same
+    # spatial label. Isolated label changes cannot establish a pulse rate.
+    transitions = np.flatnonzero(np.diff(labels[assigned]) != 0) + 1
+    runs = [run for run in np.split(assigned, transitions) if len(run) >= 8]
+    if {labels[run[0]] for run in runs} != set(labels[assigned]):
+        return False
+    periods = np.array([np.median(np.diff(times[run])) for run in runs])
+    period = np.median(periods)
+    if np.any(np.abs(1 / periods - 1 / period) > max_rate_difference):
+        return False
+    # Require most pooled intervals to fit one clock. Also veto a brief burst
+    # of interleaving that would disappear in whole-file percentiles.
+    if np.mean(np.abs(intervals - period) <= 0.2 * period) < 0.90:
+        return False
+    short = np.r_[0, np.cumsum(intervals < 0.65 * period)]
+    width = min(20, len(intervals))
+    if np.any(short[width:] - short[:-width] >= 3):
+        return False
+
+    for previous, following in zip(runs, runs[1:]):
+        if labels[previous[-1]] == labels[following[0]]:
+            continue
+        tail, head = previous[-20:], following[:20]
+        if times[head[0]] - times[tail[-1]] > max_gap:
+            return False
+        if abs(1 / np.median(np.diff(times[tail])) -
+               1 / np.median(np.diff(times[head]))) > max_rate_difference:
+            return False
+        # Each median position represents a window; measure elapsed time
+        # between those windows' median timestamps.
+        dt = np.median(times[head]) - np.median(times[tail])
+        distance = np.hypot(np.median(x[tail]) - np.median(x[head]),
+                            np.median(y[tail]) - np.median(y[head]))
+        if distance > position_tolerance + max_speed * dt:
+            return False
+    return True
+
+
+def link_sequential_clusters(samples, x, y, labels, fs, max_gap, max_speed,
+                             position_tolerance, max_rate_difference):
+    """Link successive, non-overlapping spatial groups within one recording.
+
+    Use the median positions and pulse intervals of the last/first 20 events.
+    Groups with overlapping spans can share an ID if the pooled events support
+    a continuous pulse train. Preserve the input spatial labels for review.
+    """
+    groups = [np.flatnonzero(labels == k) for k in np.unique(labels[labels >= 0])]
+    groups.sort(key=lambda idx: samples[idx[0]])
+    linked = labels.copy()
+    if len(groups) < 2:
+        return linked
+    starts = np.array([samples[idx[0]] for idx in groups])
+    ends = np.array([samples[idx[-1]] for idx in groups])
+    if (np.any(starts[1:] <= np.maximum.accumulate(ends[:-1]))
+            and _one_continuous_train(samples, x, y, labels, fs, max_gap, max_speed,
+                                      position_tolerance, max_rate_difference)):
+        linked[labels >= 0] = labels[groups[0][0]]
+        return linked
+    isolated = np.ones(len(groups), dtype=bool)
+    isolated[1:] &= starts[1:] > np.maximum.accumulate(ends[:-1])
+    isolated[:-1] &= ends[:-1] < starts[1:]
+    for i in range(1, len(groups)):
+        left, right = groups[i - 1], groups[i]
+        gap = (starts[i] - ends[i - 1]) / fs
+        if not (isolated[i - 1] and isolated[i] and 0 < gap <= max_gap):
+            continue
+        if min(len(left), len(right)) < 8:
+            continue
+        tail, head = left[-20:], right[:20]
+        rate_left = fs / np.median(np.diff(samples[tail]))
+        rate_right = fs / np.median(np.diff(samples[head]))
+        distance = np.hypot(np.median(x[tail]) - np.median(x[head]),
+                            np.median(y[tail]) - np.median(y[head]))
+        if (abs(rate_right - rate_left) <= max_rate_difference
+                and distance <= position_tolerance + max_speed * gap):
+            linked[right] = linked[left[-1]]
+    return linked
+
+
+def amplitude_fingerprint(snaps):
+    """Median relative channel amplitudes across a nonempty group of EODs."""
+    values = np.maximum(snaps, 0.0) ** 0.25
+    sums = values.sum(axis=1, keepdims=True)
+    values /= np.where(sums > 0, sums, 1)
+    fp = np.median(values, axis=0)
+    if not np.any(fp):
+        fp[0] = 1.0
+    return fp / np.linalg.norm(fp)
+
+
 def compute_amp_fingerprints(snaps: np.ndarray,
                               labels: np.ndarray,
                               min_events: int = 20) -> dict:
@@ -86,16 +194,7 @@ def compute_amp_fingerprints(snaps: np.ndarray,
         mask = labels == k
         if mask.sum() < min_events:
             continue
-        V = np.maximum(snaps[mask], 0.0) ** 0.25          # fourth-root compression
-        row_sums = V.sum(axis=1, keepdims=True)
-        row_sums[row_sums == 0] = np.finfo(float).eps
-        V /= row_sums                                      # per-event sum-normalise
-        fp = np.median(V, axis=0)
-        nrm = np.linalg.norm(fp)
-        if nrm == 0:
-            fp[0] = 1.0
-            nrm = 1.0
-        fingerprints[int(k)] = fp / nrm                   # L2-normalise
+        fingerprints[int(k)] = amplitude_fingerprint(snaps[mask])
     return fingerprints
 
 

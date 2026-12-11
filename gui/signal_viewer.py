@@ -1,46 +1,50 @@
-"""1-second EOD signal viewer with cluster-colour-coded detection markers."""
+"""Signed EOD waveforms on the recording timeline."""
 
 from __future__ import annotations
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout,
-                              QLabel, QCheckBox, QDoubleSpinBox)
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QSignalBlocker, pyqtSignal
+from PyQt5.QtGui import QIcon, QPixmap
+from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QGridLayout,
+                              QLabel, QCheckBox, QComboBox, QDoubleSpinBox,
+                              QSizePolicy, QTabWidget, QPushButton)
+
+from core.signal_proc import eod_windows
+from gui.detector_view import DetectorView
+from gui.plot_widget import track_color
+from gui.umap_widget import cluster_color
 
 _CH_COLORS = [
     '#e06c75', '#98c379', '#e5c07b', '#61afef',
     '#c678dd', '#56b6c2', '#d19a66', '#abb2bf',
 ]
 
-_CLUSTER_PALETTE = [
-    '#e06c75', '#98c379', '#e5c07b', '#61afef',
-    '#c678dd', '#56b6c2', '#d19a66', '#ff6b6b',
-    '#ffd93d', '#6bcb77', '#4d96ff',
-]
-
-
-def _cluster_brush(label: int) -> pg.mkBrush:
-    from PyQt5.QtGui import QColor
-    if label < 0:
-        return pg.mkBrush(160, 160, 160, 100)   # noise → grey
-    c = QColor(_CLUSTER_PALETTE[(label - 1) % len(_CLUSTER_PALETTE)])
-    return pg.mkBrush(c.red(), c.green(), c.blue(), 220)
+def sparse_waveform(samples, windows, recording_samples):
+    """Keep recorded samples once in overlapping windows and break each gap with NaN."""
+    width = windows.shape[1]
+    indices = samples[:, None] + np.arange(width) - width // 2
+    keep = (indices >= 0) & (indices < recording_samples)
+    keep[1:] &= indices[1:] > indices[:-1, -1:]
+    x = indices[keep]
+    y = windows[keep]
+    breaks = np.flatnonzero(np.diff(x) > 1) + 1
+    return (np.insert(x, breaks, x[breaks] - 1),
+            np.insert(y, breaks, np.nan, axis=0))
 
 
 class SignalViewer(QWidget):
-    """8-channel bandpass signal – best 1-second window per file.
+    """All channels around detections, plus a separate one-second threshold preview."""
 
-    Call ``set_data(fs, snippet, event_times_sec, event_labels, fname)``
-    whenever a new file is available.
-    """
+    track_colors_changed = pyqtSignal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._fs: float = 20000.0
-        self._data: np.ndarray | None = None
-        self._events_sec: np.ndarray | None = None
-        self._event_labels: np.ndarray | None = None
+        self._windows = None
+        self._samples = self._labels = np.empty(0, dtype=int)
+        self._tracks = {}
+        self._recording_samples = 0
         self._build_ui()
 
     # ------------------------------------------------------------------
@@ -49,23 +53,86 @@ class SignalViewer(QWidget):
 
     def set_data(self, fs: float, snippet: np.ndarray,
                  event_times_sec: np.ndarray,
-                 event_labels=None, fname: str = "") -> None:
-        """Show one second of data.
-
-        Args:
-            fs:              sample rate of snippet (Hz)
-            snippet:         (N × 8) filtered signal for ~1 second
-            event_times_sec: event times in seconds (relative to snippet start)
-            event_labels:    cluster labels per event (None → all grey)
-            fname:           filename shown in header
-        """
+                 event_labels=None, fname: str = "", *, envelope=None, windows=None,
+                 samples=None, labels=None, tracks=None, recording_samples=None) -> None:
+        """Load full-file event windows and the detector's representative snippet."""
         self._fs = fs
-        self._data = snippet
-        self._events_sec = np.asarray(event_times_sec) if event_times_sec is not None else np.array([])
-        self._event_labels = (np.asarray(event_labels, dtype=int)
-                              if event_labels is not None else None)
+        self.detector.set_data(fs, envelope)
+        previous_label = self._group.currentData()
+        previous_id = self._tracks.get(previous_label)
+        if windows is None:
+            times = [] if event_times_sec is None else event_times_sec
+            samples = np.rint(np.asarray(times) * fs).astype(int)
+            windows = eod_windows(snippet, samples, fs)
+            labels = event_labels
+            recording_samples = len(snippet)
+        self._samples = np.asarray(samples, dtype=int)
+        self._windows = windows
+        self._labels = (np.asarray(labels, dtype=int) if labels is not None
+                        else np.full(len(samples), -1, dtype=int))
+        self._tracks = tracks or {}
+        self._recording_samples = int(recording_samples)
+        keep_label = next((label for label, track in self._tracks.items()
+                           if track == previous_id), -1 if previous_label == -1 else None)
+        self._populate_groups(keep_label)
         self._file_label.setText(fname)
+        self._file_label.setToolTip(fname)
+        if snippet.shape[1] != len(self._plots):
+            self._build_channels(snippet.shape[1])
         self._render()
+        self._show_full_file()
+
+    def clear_data(self, text: str = "No data") -> None:
+        self._windows = None
+        self._samples = self._labels = np.empty(0, dtype=int)
+        self._tracks = {}
+        self._recording_samples = 0
+        self._populate_groups(None)
+        self.detector.set_data(self._fs, None)
+        self._file_label.setText(text)
+        self._file_label.setToolTip(text)
+        for curve in self._curves:
+            curve.clear()
+        self._clear_events()
+
+    def _marker_color(self, label):
+        if label < 0:
+            return (160, 160, 160, 180)
+        if self._color_by.currentIndex() == 0 and label in self._tracks:
+            return track_color(self._tracks[label])
+        return cluster_color(label)
+
+    def _populate_groups(self, selected):
+        with QSignalBlocker(self._group):
+            self._group.clear()
+            self._group.addItem("All EODs", None)
+            groups = {}
+            for raw_label in np.unique(self._labels):
+                label = int(raw_label)
+                key = (("track", self._tracks[label])
+                       if self._color_by.currentIndex() == 0 and label in self._tracks
+                       else ("cluster", label))
+                groups.setdefault(key, []).append(label)
+            for members in groups.values():
+                label = members[0]
+                name = f"Cluster {label}" if label >= 0 else "Unassigned"
+                if label in self._tracks:
+                    track = f"ID {self._tracks[label]}"
+                    name = track if self._color_by.currentIndex() == 0 else f"{track} · {name}"
+                swatch = QPixmap(12, 12)
+                swatch.fill(pg.mkColor(*self._marker_color(label)))
+                self._group.addItem(QIcon(swatch), name, label)
+                if selected in members:
+                    self._group.setCurrentIndex(self._group.count() - 1)
+
+    def _change_colors(self):
+        self._populate_groups(self._group.currentData())
+        self._render()
+        self.track_colors_changed.emit(self._color_by.currentIndex() == 0)
+
+    def _show_full_file(self):
+        if self._recording_samples:
+            self._plots[0].setXRange(0, self._recording_samples / self._fs, padding=0)
 
     # ------------------------------------------------------------------
     # UI construction
@@ -77,30 +144,56 @@ class SignalViewer(QWidget):
         root.setSpacing(1)
 
         self._file_label = QLabel("No data")
-        self._file_label.setStyleSheet("color:#abb2bf; font-style:italic; font-size:8pt;")
+        self._file_label.setStyleSheet("color:#abb2bf; font-style:italic;")
+        self._file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         root.addWidget(self._file_label)
+        tabs = QTabWidget()
+        root.addWidget(tabs, stretch=1)
+        waveform = QWidget()
+        tabs.addTab(waveform, "Waveform")
+        self.detector = DetectorView()
+        tabs.addTab(self.detector, "Detection threshold")
+        root = QVBoxLayout(waveform)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(1)
 
         # ---- Manual Y-scale controls ----
-        scale_row = QHBoxLayout()
-        scale_row.setSpacing(4)
+        scale_controls = QGridLayout()
+        scale_controls.setHorizontalSpacing(4)
+        scale_controls.setVerticalSpacing(1)
+        self._color_by = QComboBox()
+        self._color_by.addItems(["Track colors", "Cluster colors"])
+        self._color_by.setAccessibleName("Marker colors")
+        self._group = QComboBox()
+        self._group.setAccessibleName("Show EODs for track or cluster")
+        self._group.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self._group.addItem("All EODs", None)
+        full_file = QPushButton("Full file")
+        full_file.setToolTip("Reset the waveform time axis to the full recording")
+        full_file.clicked.connect(self._show_full_file)
+        scale_controls.addWidget(self._color_by, 0, 0, 1, 2)
+        scale_controls.addWidget(self._group, 0, 2, 1, 3)
+        self._color_by.currentIndexChanged.connect(self._change_colors)
+        self._group.currentIndexChanged.connect(self._render)
         self._lock_scale = QCheckBox("Lock Y scale")
-        self._lock_scale.setStyleSheet("color:#abb2bf; font-size:8pt;")
+        self._lock_scale.setStyleSheet("color:#abb2bf;")
         self._ymin_spin = QDoubleSpinBox()
         self._ymax_spin = QDoubleSpinBox()
         for sp in (self._ymin_spin, self._ymax_spin):
             sp.setRange(-100.0, 100.0)
             sp.setSingleStep(0.001)
             sp.setDecimals(4)
-            sp.setFixedWidth(90)
+            sp.setMaximumWidth(90)
         self._ymin_spin.setValue(-0.05)
         self._ymax_spin.setValue(0.05)
-        scale_row.addWidget(self._lock_scale)
-        scale_row.addWidget(QLabel("Min:"))
-        scale_row.addWidget(self._ymin_spin)
-        scale_row.addWidget(QLabel("Max:"))
-        scale_row.addWidget(self._ymax_spin)
-        scale_row.addStretch()
-        root.addLayout(scale_row)
+        scale_controls.addWidget(self._lock_scale, 1, 0, 1, 2)
+        scale_controls.addWidget(full_file, 1, 2, 1, 2)
+        scale_controls.addWidget(QLabel("Min:"), 2, 0)
+        scale_controls.addWidget(self._ymin_spin, 2, 1)
+        scale_controls.addWidget(QLabel("Max:"), 2, 2)
+        scale_controls.addWidget(self._ymax_spin, 2, 3)
+        scale_controls.setColumnStretch(4, 1)
+        root.addLayout(scale_controls)
 
         self._lock_scale.stateChanged.connect(self._apply_yscale)
         self._ymin_spin.valueChanged.connect(self._apply_yscale)
@@ -115,22 +208,30 @@ class SignalViewer(QWidget):
         self._plots:       list[pg.PlotItem] = []
         self._curves:      list[pg.PlotDataItem] = []
         self._ev_items:    list[list] = []   # per-channel list of ScatterPlotItems
+        self._build_channels(8)
 
+    def _build_channels(self, count: int) -> None:
+        self._glw.clear()
+        self._plots.clear()
+        self._curves.clear()
+        self._ev_items.clear()
         link_to = None
-        for i in range(8):
-            col = _CH_COLORS[i]
+        for i in range(count):
+            col = _CH_COLORS[i % len(_CH_COLORS)]
             p = self._glw.addPlot(row=i, col=0)
-            p.setLabel('left', f'CH{i+1}', color=col, **{'font-size': '8pt'})
+            p.setLabel('left', f'CH{i+1}', color=col)
             p.showGrid(x=True, y=False, alpha=0.15)
             p.setMenuEnabled(False)
             p.hideButtons()
-            p.getAxis('left').setWidth(36)
+            p.getAxis('left').enableAutoSIPrefix(False)
+            p.getAxis('left').setWidth(72)
 
-            if i < 7:
+            if i < count - 1:
                 p.getAxis('bottom').setStyle(showValues=False)
                 p.getAxis('bottom').setHeight(0)
             else:
                 p.setLabel('bottom', 'Time (s)')
+                p.getAxis('bottom').enableAutoSIPrefix(False)
 
             if link_to is not None:
                 p.setXLink(link_to)
@@ -139,6 +240,7 @@ class SignalViewer(QWidget):
 
             curve = p.plot(pen=pg.mkPen(color=col, width=1))
             curve.setClipToView(True)
+            p.setToolTip("Click a triangle to zoom to its EOD")
 
             self._plots.append(p)
             self._curves.append(curve)
@@ -162,54 +264,45 @@ class SignalViewer(QWidget):
                 p.enableAutoRange(axis='y')
 
     def _render(self) -> None:
-        if self._data is None:
+        if self._windows is None:
             return
-
-        n_ch = min(8, self._data.shape[1])
-        n    = self._data.shape[0]
-        t_arr = np.arange(n) / self._fs
-
-        # Waveforms
-        for ch in range(n_ch):
-            self._curves[ch].setData(x=t_arr, y=self._data[:, ch])
-            self._plots[ch].setXRange(t_arr[0], t_arr[-1], padding=0.02)
-
+        label = self._group.currentData()
+        selected = slice(None) if label is None else self._labels == label
+        if self._color_by.currentIndex() == 0 and label in self._tracks:
+            members = [k for k, track in self._tracks.items() if track == self._tracks[label]]
+            selected = np.isin(self._labels, members)
+        samples = self._samples[selected]
+        labels = self._labels[selected]
+        windows = self._windows[selected]
+        x, y = sparse_waveform(samples, windows, self._recording_samples)
+        seconds = x / self._fs
+        for ch, curve in enumerate(self._curves):
+            curve.setData(seconds, y[:, ch], connect="finite")
         self._apply_yscale()
+        self._clear_events()
 
-        # Remove old event scatter items
-        for ch in range(n_ch):
-            for item in self._ev_items[ch]:
-                self._plots[ch].removeItem(item)
-            self._ev_items[ch].clear()
+        centers = samples / self._fs
+        peak_values = windows[:, windows.shape[1] // 2, :]
+        for cluster in np.unique(labels):
+            match = labels == cluster
+            brush = pg.mkBrush(*self._marker_color(int(cluster)))
+            for ch, plot in enumerate(self._plots):
+                markers = pg.ScatterPlotItem(x=centers[match], y=peak_values[match, ch],
+                                             symbol="t", size=7, brush=brush, pen=None)
+                markers.sigClicked.connect(self._zoom_event)
+                plot.addItem(markers)
+                self._ev_items[ch].append(markers)
 
-        if self._events_sec is None or len(self._events_sec) == 0:
-            return
+    def _zoom_event(self, scatter, points, event):
+        if len(points):
+            center = points[0].pos().x()
+            self._plots[0].setXRange(max(0, center - 0.005),
+                                     min(self._recording_samples / self._fs, center + 0.005),
+                                     padding=0)
+            event.accept()
 
-        et  = self._events_sec
-        lbl = (self._event_labels if self._event_labels is not None
-               else np.ones(len(et), dtype=int))
-
-        # Clip event times to snippet range
-        mask = (et >= 0) & (et <= t_arr[-1])
-        et   = et[mask]
-        lbl  = lbl[mask]
-        if len(et) == 0:
-            return
-
-        # Add one ScatterPlotItem per unique cluster per channel
-        unique_labels = np.unique(lbl)
-        for ch in range(n_ch):
-            ch_data = self._data[:, ch]
-            for cluster_lbl in unique_labels:
-                cmask  = lbl == cluster_lbl
-                ev_t   = et[cmask]
-                ev_i   = np.clip((ev_t * self._fs).astype(int), 0, n - 1)
-                ev_y   = ch_data[ev_i]
-                sc = pg.ScatterPlotItem(
-                    x=ev_t, y=ev_y,
-                    symbol='t', size=10,
-                    brush=_cluster_brush(int(cluster_lbl)),
-                    pen=pg.mkPen(None),
-                )
-                self._plots[ch].addItem(sc)
-                self._ev_items[ch].append(sc)
+    def _clear_events(self) -> None:
+        for plot, items in zip(self._plots, self._ev_items):
+            for item in items:
+                plot.removeItem(item)
+            items.clear()
